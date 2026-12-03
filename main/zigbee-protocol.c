@@ -1,5 +1,13 @@
-// Forward declaration to avoid circular dependency issue in ESP-IDF library
-// This must come before any includes that might include esp_zigbee_zcl_core.h
+/**
+ * @file zigbee-protocol.c
+ * @brief Zigbee network lifecycle, binding, reporting and attribute persistence.
+ *
+ * Everything here runs in the Zigbee stack context, i.e. inside
+ * esp_zb_stack_main_loop_iteration() on the app_main task.
+ */
+
+// Works around a circular include in the esp-zigbee-lib headers.
+// Must precede the SDK includes.
 typedef struct esp_zb_zcl_command_send_status_s esp_zb_zcl_command_send_status_message_t;
 typedef void (*esp_zb_zcl_command_send_status_callback_t)(esp_zb_zcl_command_send_status_message_t message);
 
@@ -10,7 +18,7 @@ typedef void (*esp_zb_zcl_command_send_status_callback_t)(esp_zb_zcl_command_sen
 #include "nvs.h"
 
 #include "zigbee-protocol.h"
-#include "zcl/esp_zigbee_zcl_command.h"  // Include after other headers
+#include "zcl/esp_zigbee_zcl_command.h"  // Last; see the workaround above
 
 bool zigbee_connected = false;
 
@@ -22,6 +30,8 @@ bool zigbee_connected = false;
  *
  * Range check only. Ordering between the two thresholds is handled where they
  * are used, so raising both does not depend on which one is written first.
+ *
+ * @return ESP_OK to accept; anything else refuses the write.
  */
 static signed int power_config_check_value(uint16_t attr_id, uint8_t endpoint, uint8_t *value)
 {
@@ -63,6 +73,7 @@ static void retry_steering_cb(uint8_t param)
     esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
 }
 
+// Owns and frees the request allocated in bind_cluster_to_coordinator().
 static void bind_callback(esp_zb_zdp_status_t zdo_status, void *user_ctx) {
     esp_zb_zdo_bind_req_param_t *bind_req = (esp_zb_zdo_bind_req_param_t *)user_ctx;
 
@@ -72,6 +83,11 @@ static void bind_callback(esp_zb_zdp_status_t zdo_status, void *user_ctx) {
     free(bind_req);
 }
 
+/**
+ * @brief Binds one of our server clusters to the coordinator so reports have a destination.
+ *
+ * Z2M also binds during its interview; doing it here covers coordinators that do not.
+ */
 static void bind_cluster_to_coordinator(uint16_t cluster_id) {
     esp_zb_zdo_bind_req_param_t *bind_req = calloc(1, sizeof(esp_zb_zdo_bind_req_param_t));
     if (!bind_req) {
@@ -102,11 +118,10 @@ static void configure_binding(void) {
     bind_cluster_to_coordinator(ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT);
 }
 
-/**
- * @brief Configures automatic attribute reporting to the coordinator.
- */
+// Intervals and thresholds are documented in zigbee-protocol.h.
 void configure_reporting(void) {
-    // --- Power Configuration Reporting ---
+    // Destination is our own address: this installs local reporting config.
+    // reportable_change must outlive the request, hence static.
     esp_zb_zcl_config_report_cmd_t report_cmd = {
         .zcl_basic_cmd.dst_addr_u.addr_short = esp_zb_get_short_address(),
         .zcl_basic_cmd.dst_endpoint = HA_ESP_VOLTAGE_SENSOR_ENDPOINT,
@@ -115,8 +130,8 @@ void configure_reporting(void) {
         .clusterID = ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
     };
 
-    static uint8_t reportable_change_percentage = 2; // 1% change (in 0.5% units)
-    static uint32_t reportable_change_alarm = 1; // Report any alarm state change
+    static uint8_t reportable_change_percentage = 2; // 1%; attribute is in 0.5% units
+    static uint32_t reportable_change_alarm = 1;     // Ignored for bitmaps; any change reports
 
     esp_zb_zcl_config_report_record_t records[] = {
         {
@@ -143,7 +158,6 @@ void configure_reporting(void) {
     esp_zb_zcl_config_report_cmd_req(&report_cmd);
     esp_zb_lock_release();
 
-    // --- Analog Input Reporting ---
     esp_zb_zcl_config_report_cmd_t report_cmd_analog = {
         .zcl_basic_cmd.dst_addr_u.addr_short = esp_zb_get_short_address(),
         .zcl_basic_cmd.dst_endpoint = HA_ESP_VOLTAGE_SENSOR_ENDPOINT,
@@ -152,7 +166,7 @@ void configure_reporting(void) {
         .clusterID = ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
     };
 
-    static float reportable_change_analog = 0.1f; // 0.1V change
+    static float reportable_change_analog = 0.1f;     // Volts
 
     esp_zb_zcl_config_report_record_t records_analog[] = {
         {
@@ -174,19 +188,8 @@ void configure_reporting(void) {
     ESP_LOGI(TAG, "Configured reporting for Power Config and Analog Input");
 }
 
-/**
- * @brief Manually flush a ZCL attribute report to the coordinator.
- *
- * This function sends a
- * report command to the coordinator (address 0x0000). This is used to proactively
- * send data without waiting for a poll or request.
- *
- * @param cluster_id The cluster ID of the attribute.
- * @param attr_id The attribute ID to report.
- */
 esp_err_t esp_zb_zcl_manual_report(uint16_t cluster_id, uint16_t attr_id)
 {
-    // Construct and send a report command to the coordinator.
     esp_zb_zcl_report_attr_cmd_t report_attr_cmd = {
         .address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT,
         .zcl_basic_cmd.dst_addr_u.addr_short = COORDINATOR_ADDR,
@@ -194,7 +197,7 @@ esp_err_t esp_zb_zcl_manual_report(uint16_t cluster_id, uint16_t attr_id)
         .zcl_basic_cmd.src_endpoint = HA_ESP_VOLTAGE_SENSOR_ENDPOINT,
         .clusterID = cluster_id,
         .attributeID = attr_id,
-        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI, // from server to client
+        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI, // Server (us) to client (coordinator)
     };
 
     esp_zb_lock_acquire(portMAX_DELAY);
@@ -205,12 +208,11 @@ esp_err_t esp_zb_zcl_manual_report(uint16_t cluster_id, uint16_t attr_id)
 }
 
 /**
- * @brief Handles signals from the Zigbee stack.
+ * @brief Zigbee stack signal handler (name required by the SDK).
  *
- * This function processes events like stack initialization, network joining, leaving, etc.
- * It's the main entry point for Zigbee event handling.
- *
- * @param signal_struct A pointer to the structure containing signal information.
+ * Startup sequence: SKIP_STARTUP -> BDB initialisation -> FIRST_START or REBOOT
+ * -> network steering -> STEERING. Steering is retried forever on failure and
+ * after a leave.
  */
 void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
 {
@@ -220,45 +222,36 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
 
     switch (sig_type) {
     case ESP_ZB_ZDO_SIGNAL_SKIP_STARTUP:
-        // This signal indicates the Zigbee stack is initialized and ready.
         ESP_LOGI(TAG, "Zigbee stack initialized");
-        // Start the top-level commissioning process (e.g., network steering, forming).
         esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_INITIALIZATION);
         break;
     case ESP_ZB_BDB_SIGNAL_DEVICE_FIRST_START:
     case ESP_ZB_BDB_SIGNAL_DEVICE_REBOOT:
-        // This signal indicates the device is starting up, either for the first time or after a reboot.
         if (err_status == ESP_OK) {
             ESP_LOGI(TAG, "Device started up in %s factory-reset mode",
                      esp_zb_bdb_is_factory_new() ? "" : "non");
             if (esp_zb_bdb_is_factory_new()) {
-                // If the device is factory-new, it will try to join a network.
                 ESP_LOGI(TAG, "Factory new device - starting network steering");
                 esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
             } else {
-                // If not factory-new, it will try to rejoin its previous network.
+                // Steer rather than rely on the stored network: zigbee_connected and
+                // the reporting/binding setup only happen on a STEERING success.
                 ESP_LOGI(TAG, "Non-factory device - attempting to rejoin network");
                 esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
             }
             ESP_LOGI(TAG, "PAN ID: 0x%04hx, Channel: %d", esp_zb_get_pan_id(), esp_zb_get_current_channel());
         } else {
-            // Handle initialization failure.
             ESP_LOGE(TAG, "Failed to initialize Zigbee stack (status: %s, code: 0x%x)", esp_err_to_name(err_status), err_status);
             ESP_LOGE(TAG, "Stack initialization error - device may need reset");
         }
         break;
     case ESP_ZB_BDB_SIGNAL_STEERING:
-        // This signal is received during the network steering (joining) process.
         if (err_status == ESP_OK) {
-            // Successfully joined a network.
             ESP_LOGI(TAG, "Successfully joined network");
             zigbee_connected = true;
-            // Let the coordinator configure reporting instead of doing it ourselves.
-            // Device-side reporting configuration is disabled because:
-            // 1. Standard practice: coordinator should configure reporting
-            // 2. Battery voltage cannot be configured for reporting (SDK limitation)
-            // 3. Battery percentage is successfully configured by the coordinator
-            configure_reporting();  // See function documentation for details
+            // Device-side reporting so reports flow even if the coordinator never
+            // configures them. Z2M overwrites these with its own settings.
+            configure_reporting();
             configure_binding();
             esp_zb_ieee_addr_t extended_pan_id;
             esp_zb_get_extended_pan_id(extended_pan_id);
@@ -267,20 +260,16 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
                      extended_pan_id[3], extended_pan_id[2], extended_pan_id[1], extended_pan_id[0],
                      esp_zb_get_pan_id(), esp_zb_get_current_channel());
         } else {
-            // Failed to join, will be retried by the main loop logic.
             ESP_LOGI(TAG, "Network steering failed (status: %s), retrying in 1 second...", esp_err_to_name(err_status));
-            // Simple retry without deprecated scheduler - will be handled by task
             esp_zb_scheduler_alarm(retry_steering_cb, 0, 1000);
         }
         break;
     case ESP_ZB_ZDO_SIGNAL_LEAVE:
-        // This signal indicates the device has left the network.
         ESP_LOGI(TAG, "Leave network, retrying in 3 seconds...");
-        zigbee_connected = false; // Enable retrying to join a network again.
+        zigbee_connected = false;
         esp_zb_scheduler_alarm(retry_steering_cb, 0, 3000);
         break;
     default:
-        // Catch-all for other unhandled signals.
         ESP_LOGI(TAG, "ZDO signal: %s (0x%x), status: %s, code: 0x%x", esp_zb_zdo_signal_to_string(sig_type), sig_type,
                  esp_err_to_name(err_status), err_status);
         break;
@@ -288,18 +277,14 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
 }
 
 /**
- * @brief Handles incoming ZCL attribute write commands.
+ * @brief Persists threshold writes to NVS.
  *
- * This function is called when a remote Zigbee device (like a coordinator)
- * writes to an attribute on this device.
- * 
- * It intercepts writes to the Power Configuration cluster attributes to implement
- * data persistence. When a threshold is updated remotely, this
- * handler saves the new value to Non-Volatile Storage (NVS) so it can be 
- * restored after a reboot.
+ * Called for each accepted remote write. Threshold values have already passed
+ * power_config_check_value(). NVS layout (namespace "storage"):
+ * "min_thresh" and "thresh1", both u8 in 100mV units. app_main loads them at boot.
  *
- * @param message A pointer to the message containing attribute information.
- * @return ESP_OK on success, or an error code on failure.
+ * An NVS failure is logged but not returned: the attribute still takes the new
+ * value and the device uses it until the next reboot.
  */
 static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t *message)
 {
@@ -311,7 +296,6 @@ static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t 
     ESP_LOGI(TAG, "Received ZCL attribute(0x%x) set to cluster(0x%x)",
              message->attribute.id, message->info.cluster);
 
-    // Persistence Logic: Intercept writes to Power Configuration Cluster
     if (message->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG) {
         if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID ||
             message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID) {
@@ -319,15 +303,11 @@ static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t 
             nvs_handle_t my_handle;
             esp_err_t err = nvs_open("storage", NVS_READWRITE, &my_handle);
             if (err == ESP_OK) {
-                // Extract value from the message (u8 type)
                 uint8_t val = *(uint8_t*)message->attribute.data.value;
                 const char* key = "";
-                
-                // Map Attribute ID to NVS Key
                 if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID) key = "min_thresh";
                 else if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID) key = "thresh1";
 
-                // Save to NVS
                 err = nvs_set_u8(my_handle, key, val);
                 if (err == ESP_OK) {
                     err = nvs_commit(my_handle);
@@ -347,13 +327,8 @@ static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t 
 }
 
 /**
- * @brief Handles responses to ZCL attribute read commands.
- *
- * This function is called when this device receives a response to a read
- * attribute command it previously sent. It logs the content of the response.
- *
- * @param message A pointer to the message containing the read attribute response.
- * @return ESP_OK on success.
+ * @brief Logs Read Attributes responses. The device sends no reads itself, so
+ * this is diagnostic only. The value is printed as a u8 whatever its real type.
  */
 static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_message_t *message)
 {
@@ -368,29 +343,18 @@ static esp_err_t zb_read_attr_resp_handler(const esp_zb_zcl_cmd_read_attr_resp_m
     return ESP_OK;
 }
 
-/**
- * @brief Dispatches Zigbee action callbacks to the appropriate handlers.
- *
- * This function acts as a router for different Zigbee core actions, calling
- * the relevant handler based on the callback ID.
- *
- * @param callback_id The ID of the callback being invoked.
- * @param message A pointer to the message data associated with the callback.
- * @return ESP_OK on success, or an error code from the handler.
- */
 esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id, const void *message)
 {
     esp_err_t ret = ESP_OK;
     switch (callback_id) {
     case ESP_ZB_CORE_SET_ATTR_VALUE_CB_ID:
-        // Handle attribute write requests.
         ret = zb_attribute_handler((esp_zb_zcl_set_attr_value_message_t *)message);
         break;
     case ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID:
-        // Handle attribute read responses.
         ret = zb_read_attr_resp_handler((esp_zb_zcl_cmd_read_attr_resp_message_t *)message);
         break;
     case ESP_ZB_CORE_CMD_DEFAULT_RESP_CB_ID:
+        // Replies to our reports and configure-reporting commands; logged for debugging.
         esp_zb_zcl_cmd_default_resp_message_t *cmd_default_resp_msg = (esp_zb_zcl_cmd_default_resp_message_t *)message;
         ESP_LOGI(TAG,
             "Default Response: cluster_id=0x%04X cmd_id=0x%02X cmd_dir=0x%02X cmd_is_common=0x%02X resp_to_cmd=0x%02X status=0x%02X",

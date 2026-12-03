@@ -1,17 +1,20 @@
+/**
+ * @file adc-sensor.h
+ * @brief Battery voltage measurement. Configuration lives in adc-sensor.c.
+ */
 #pragma once
 
 #include "esp_err.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 
-/**
- * @brief Initializes the ADC for voltage measurement.
- */
+/** @brief Sets up ADC1 and calibration. Aborts on failure. Call once before reading. */
 void adc_sensor_init(void);
 
 /**
- * @brief Reads the battery voltage from the ADC or returns a simulated value.
+ * @brief Returns battery voltage in volts, averaged over SAMPLE_COUNT samples.
  *
- * @return The calculated or simulated battery voltage as a float.
+ * Returns the simulated sawtooth instead when USE_SIMULATED_VOLTAGE is 1.
+ * Blocks for the duration of the sampling.
  */
 float adc_sensor_read_voltage(void);

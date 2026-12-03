@@ -1,4 +1,15 @@
-// Includes for Zigbee, FreeRTOS, ADC, NVS, and logging
+/**
+ * @file zb_battery_monitor.c
+ * @brief Application entry: builds the Zigbee device, then runs the main loop.
+ *
+ * Two tasks:
+ * - voltage_measurement_task reads the ADC every MEASUREMENT_INTERVAL_MS and
+ *   posts to voltage_queue.
+ * - app_main owns the Zigbee stack. It drives the stack with
+ *   esp_zb_stack_main_loop_iteration() and handles readings between iterations,
+ *   so attribute access here needs no esp_zb_lock. Stack callbacks
+ *   (zigbee-protocol.c) run on this task too.
+ */
 #include "adc-sensor.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -9,56 +20,37 @@
 
 #include "zigbee-protocol.h"
 
-// --- Constants and Configuration ---
-
-// Tag for logging
 #define TAG "ZB_BATTERY_MONITOR"
 
-// --- Global Variables ---
-static uint32_t previous_alarm_state = 0;            // batteryAlarmState bitmap: 0=OK, ALARM_LOW, ALARM_CRITICAL
+// Last value written to BatteryAlarmState: 0, ALARM_LOW or ALARM_CRITICAL.
+// Also feeds the hysteresis in compute_alarm_state().
+static uint32_t previous_alarm_state = 0;
 
-static QueueHandle_t voltage_queue;                // FreeRTOS queue to pass voltage readings from measurement task to main loop
+static QueueHandle_t voltage_queue;                // float volts, measurement task -> app_main
 
-/**
- * @brief FreeRTOS task for periodic voltage measurement.
- *
- * This task continuously reads the battery voltage at a fixed interval
- * (`MEASUREMENT_INTERVAL_MS`) and sends the result to the `voltage_queue`.
- *
- * @param pvParameters Unused task parameters.
- */
+// Separate task so ADC sampling never delays stack processing.
 static void voltage_measurement_task(void *pvParameters)
 {
     float current_voltage = 0.0f;
     while (1) {
         current_voltage = adc_sensor_read_voltage();
-        // Send the measured voltage to the main loop via a queue.
-        xQueueSend(voltage_queue, &current_voltage, 0);
-        // Wait for the next measurement interval.
+        xQueueSend(voltage_queue, &current_voltage, 0);   // Drop the reading if the queue is full
         vTaskDelay(pdMS_TO_TICKS(MEASUREMENT_INTERVAL_MS));
     }
 }
 
-// --- Helper Function ---
 /**
- * @brief Reads a uint8_t attribute value from the local ZCL attribute database.
- * 
- * This helper simplifies accessing the ZCL internal structure to retrieve
- * the current value of an attribute. It handles the pointer dereferencing
- * required by the ESP Zigbee SDK.
- * 
- * @param endpoint The Zigbee endpoint ID (e.g., HA_ESP_VOLTAGE_SENSOR_ENDPOINT).
- * @param cluster_id The ZCL cluster ID (e.g., ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG).
- * @param attr_id The specific attribute ID to read.
- * 
- * @return The uint8_t value of the attribute, or 0 if not found/invalid.
+ * @brief Reads a u8 server attribute from the stack's attribute storage.
+ *
+ * @return The value, or 0 if the attribute does not exist. 0 fails
+ *         THRESHOLD_IN_RANGE, so a missing threshold falls back to its default.
  */
 static uint8_t read_zcl_attribute_uint8(uint8_t endpoint, uint16_t cluster_id, uint16_t attr_id) {
     esp_zb_zcl_attr_t *attr = esp_zb_zcl_get_attribute(endpoint, cluster_id, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, attr_id);
     if (attr && attr->data_p) {
         return *(uint8_t *)attr->data_p;
     }
-    return 0; // Default or error value
+    return 0;
 }
 
 /**
@@ -75,8 +67,10 @@ static void set_zcl_attribute(uint16_t cluster_id, uint16_t attr_id, void *value
     }
 }
 
-#define ALARM_CRITICAL (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_VOLTAGE_LOW) // Bit 0
-#define ALARM_LOW      (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_ALARM1)      // Bit 1 (Z2M also treats as low)
+// BatteryAlarmState bits. Exactly one is set at a time; the Z2M converter maps
+// 0/1/2 to ok/critical/low, and its battery_low is true for either.
+#define ALARM_CRITICAL (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_VOLTAGE_LOW) // Bit 0: below MinThreshold
+#define ALARM_LOW      (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_ALARM1)      // Bit 1: below Threshold1
 
 /**
  * @brief Maps a voltage to a batteryAlarmState bitmap, with hysteresis.
@@ -105,21 +99,14 @@ static uint32_t compute_alarm_state(float voltage, float critical_v, float low_v
     return 0;
 }
 
-// --- Zigbee Device Mode ---
-// Set to 1 to configure the device as a Zigbee Router, 0 for an End Device.
-// Routers can relay messages for other devices but consume more power.
-// End Devices are low-power and sleep, but cannot relay messages.
+// 1 = Router (relays for other devices), 0 = End Device.
+// Router mode also needs CONFIG_ZB_ZCZR=y in place of CONFIG_ZB_ZED in sdkconfig.
+// Neither mode sleeps yet: power management is off, so the radio is always on.
 #define ROUTER_MODE 0
 
-/**
- * @brief Main application entry point.
- *
- * This function initializes all necessary components (NVS, ADC, Zigbee stack)
- * and contains the main application loop.
- */
 void app_main(void)
 {
-    // --- Platform and NVS Initialization ---
+    // --- Platform and NVS ---
     esp_zb_platform_config_t platform_config = {
         .radio_config = {
             .radio_mode = ZB_RADIO_MODE_NATIVE,
@@ -129,10 +116,10 @@ void app_main(void)
         },
     };
 
-    // Initialize Non-Volatile Storage (NVS) to store Zigbee network data.
+    // NVS holds our thresholds. Zigbee network state lives in the zb_storage partition.
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        // If NVS is corrupted or has an old version, erase and re-initialize it.
+        // Erasing loses stored thresholds; the defaults apply until they are set again.
         ESP_LOGW(TAG, "NVS corrupted or new version found, erasing...");
         ESP_ERROR_CHECK(nvs_flash_erase());
         ret = nvs_flash_init();
@@ -142,24 +129,22 @@ void app_main(void)
     
     ESP_ERROR_CHECK(esp_zb_platform_config(&platform_config));
 
-    // --- Hardware and Logging Initialization ---
-    adc_sensor_init(); // Initialize the ADC.
+    adc_sensor_init();
 
     ESP_LOGI(TAG, "ESP32-H2 Zigbee Battery Monitor starting...");
 
-    // --- Zigbee Stack Initialization ---
-    // Set a custom IEEE address for the device (useful for debugging and static identification).
+    // --- Zigbee stack ---
+    // Replaces the factory MAC-derived IEEE address with a fixed one.
+    // Every board gets the same address: change it before putting two on one network.
     uint8_t custom_ieee_addr[8] = {0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x01};
     esp_zb_set_long_address(custom_ieee_addr);
 
-    // Print the device's IEEE address at startup for identification.
     esp_zb_ieee_addr_t ieee_addr;
     esp_zb_get_long_address(ieee_addr);
     ESP_LOGI(TAG, "Device IEEE Address: %02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x",
         ieee_addr[7], ieee_addr[6], ieee_addr[5], ieee_addr[4],
         ieee_addr[3], ieee_addr[2], ieee_addr[1], ieee_addr[0]);
     
-    // Configure the Zigbee device role (Router or End Device).
 #if ROUTER_MODE
     ESP_LOGI(TAG, "Configuring as Zigbee Router");
     esp_zb_cfg_t network_config = {
@@ -174,7 +159,7 @@ void app_main(void)
 #else
     ESP_LOGI(TAG, "Configuring as End Device");
     esp_zb_cfg_t network_config = {
-        .esp_zb_role = ESP_ZB_DEVICE_TYPE_ED,  // End Device - sleeps to save power.
+        .esp_zb_role = ESP_ZB_DEVICE_TYPE_ED,
         .install_code_policy = INSTALLCODE_POLICY_ENABLE,
         .nwk_cfg = {
             .zed_cfg = {
@@ -187,7 +172,7 @@ void app_main(void)
     ESP_LOGI(TAG, "Initializing Zigbee stack...");
     esp_zb_init(&network_config);
 
-    // Enable more detailed Zigbee logging for debugging purposes.
+    // Verbose stack logging for development. Noisy; lower before deployment.
     esp_log_level_set("ESP_ZB", ESP_LOG_DEBUG);
     esp_log_level_set("ESP_ZB_ZCL", ESP_LOG_DEBUG);
     esp_log_level_set("ESP_ZB_ZDO", ESP_LOG_DEBUG);
@@ -201,27 +186,22 @@ void app_main(void)
     ESP_LOGI(TAG, "Channel mask: 0x%08x", (unsigned int)ESP_ZB_PRIMARY_CHANNEL_MASK);
     ESP_LOGI(TAG, "ED timeout: %d, Keep alive: %d", ED_AGING_TIMEOUT, ED_KEEP_ALIVE);
 
-    // --- Zigbee Cluster and Endpoint Configuration ---
-    // Create a list of clusters that this device will support.
+    // --- Clusters, all on one endpoint ---
     esp_zb_cluster_list_t *clusters = esp_zb_zcl_cluster_list_create();
 
-    // --- Basic Cluster (Server) ---
-    // This cluster provides basic information about the device.
+    // Basic: identity. Z2M picks the converter by model identifier.
     esp_zb_attribute_list_t *basic_cluster_attributes = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_BASIC);
-    
-    
-    // Add mandatory basic cluster attributes.
+
     uint8_t zcl_version = ESP_ZB_ZCL_BASIC_ZCL_VERSION_DEFAULT_VALUE;
     ESP_ERROR_CHECK(esp_zb_basic_cluster_add_attr(basic_cluster_attributes, ESP_ZB_ZCL_ATTR_BASIC_ZCL_VERSION_ID, &zcl_version));
 
 #if ROUTER_MODE
-    uint8_t power_source = 0x01; // Mains power
+    uint8_t power_source = 0x01; // ZCL: mains, single phase
 #else
-    uint8_t power_source = 0x03; // Battery power
+    uint8_t power_source = 0x03; // ZCL: battery
 #endif
     ESP_ERROR_CHECK(esp_zb_basic_cluster_add_attr(basic_cluster_attributes, ESP_ZB_ZCL_ATTR_BASIC_POWER_SOURCE_ID, &power_source));
-    
-    // Add optional attributes like manufacturer and model.
+
     ESP_ERROR_CHECK(esp_zb_basic_cluster_add_attr(basic_cluster_attributes, ESP_ZB_ZCL_ATTR_BASIC_MANUFACTURER_NAME_ID, MANUFACTURER_NAME));
     ESP_ERROR_CHECK(esp_zb_basic_cluster_add_attr(basic_cluster_attributes, ESP_ZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID, MODEL_IDENTIFIER));
     //char sw_version[] = "1.0.0";
@@ -229,26 +209,20 @@ void app_main(void)
 
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_basic_cluster(clusters, basic_cluster_attributes, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
 
-    // --- Identify Cluster (Server) ---
-    // This cluster allows the device to be identified (e.g., by blinking an LED).
+    // Identify: required by the HA profile. There is no LED, so it does nothing visible.
     esp_zb_attribute_list_t *identify_cluster_attributes = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_IDENTIFY);
     uint16_t identify_time = 0;
     ESP_ERROR_CHECK(esp_zb_identify_cluster_add_attr(identify_cluster_attributes, ESP_ZB_ZCL_ATTR_IDENTIFY_IDENTIFY_TIME_ID, &identify_time));
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_identify_cluster(clusters, identify_cluster_attributes, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
 
-    // --- Power Configuration Cluster (Server) ---
-    // This cluster is used to report battery information.
+    // Power Configuration: voltage, percentage, thresholds and alarm state.
     esp_zb_attribute_list_t *power_config_cluster_attributes = esp_zb_power_config_cluster_create(NULL);
 
-    // Open NVS to load stored thresholds
-    // Namespace: "storage"
-    // Keys:
-    //  - "min_thresh" (u8): Critical voltage threshold (units of 100mV)
-    //  - "thresh1"    (u8): Warning voltage threshold (units of 100mV)
+    // Thresholds persist in NVS namespace "storage", u8 in 100mV units:
+    // "min_thresh" (critical) and "thresh1" (low). Written by zb_attribute_handler().
     nvs_handle_t my_handle;
     esp_err_t err = nvs_open("storage", NVS_READWRITE, &my_handle);
-    
-    // Default values
+
     uint8_t battery_low_threshold = DEFAULT_CRITICAL_100MV;
     uint8_t battery_threshold1 = DEFAULT_LOW_100MV;
 
@@ -276,17 +250,19 @@ void app_main(void)
         ESP_LOGW(TAG, "Error (%s) opening NVS handle!", esp_err_to_name(err));
     }
 
-    // Add attributes for battery voltage, percentage, thresholds and alarm state.
-    // NOTE: Battery voltage is added but cannot be configured for automatic reporting due to SDK limitation.
-    // The SDK defines BATTERY_VOLTAGE as READ_ONLY without the REPORTING flag, unlike BATTERY_PERCENTAGE_REMAINING
-    // which includes READ_ONLY | REPORTING. See README.md for details.
-    uint8_t battery_voltage_zb = 120; // Initial value (12.0V)
+    // The stack copies each initial value at registration. These locals are not
+    // linked to the live attributes afterwards; see the measurement loop.
+
+    // BatteryVoltage, 100mV units. Readable but not reportable: the SDK omits the
+    // REPORTING flag (see README Known Issues). Analog Input carries the live value.
+    uint8_t battery_voltage_zb = 120;
     ESP_ERROR_CHECK(esp_zb_power_config_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &battery_voltage_zb));
 
-    uint8_t battery_percent_zb = 100; // Initial value
-    // Battery percentage supports automatic reporting and will be configured by the coordinator.
+    // BatteryPercentageRemaining, 0.5% units (200 = 100%).
+    uint8_t battery_percent_zb = 100;
     ESP_ERROR_CHECK(esp_zb_power_config_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &battery_percent_zb));
 
+    // Thresholds added by hand with READ_WRITE access so the coordinator can set them.
     ESP_ERROR_CHECK(esp_zb_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID, ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &battery_low_threshold));
 
     ESP_ERROR_CHECK(esp_zb_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID, ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &battery_threshold1));
@@ -295,65 +271,56 @@ void app_main(void)
 
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_power_config_cluster(clusters, power_config_cluster_attributes, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
 
-    // --- Analog Input Cluster (Server) ---
-    // This cluster provides an interface for reading the value of an analog measurement.
+    // Analog Input: PresentValue is the voltage as a float, in volts. The only
+    // full-precision, reportable voltage the device exposes.
     esp_zb_analog_input_cluster_cfg_t analog_input_cfg = {
         .out_of_service = false,
         .present_value = 0.0f,
         .status_flags = 0
     };
     esp_zb_attribute_list_t *analog_input_attributes = esp_zb_analog_input_cluster_create(&analog_input_cfg);
-    
-    // Check if attributes are created successfully by the helper before adding manual ones.
-    // The helper `esp_zb_analog_input_cluster_create` adds mandatory attributes:
-    // PresentValue, StatusFlags, OutOfService.
-    
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_analog_input_cluster(clusters, analog_input_attributes, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
 
-    // --- Create Endpoint ---
-    // An endpoint is a logical interface on the device.
     esp_zb_ep_list_t *endpoints = esp_zb_ep_list_create();
     esp_zb_endpoint_config_t endpoint_config = {
         .endpoint = HA_ESP_VOLTAGE_SENSOR_ENDPOINT,
-        .app_profile_id = ESP_ZB_AF_HA_PROFILE_ID, // Home Automation profile.
-        .app_device_id = ESP_ZB_HA_SIMPLE_SENSOR_DEVICE_ID, // Standard sensor device ID.
+        .app_profile_id = ESP_ZB_AF_HA_PROFILE_ID,
+        .app_device_id = ESP_ZB_HA_SIMPLE_SENSOR_DEVICE_ID,
         .app_device_version = 0
     };
-    // Add the cluster list to the endpoint.
     ESP_ERROR_CHECK(esp_zb_ep_list_add_ep(endpoints, clusters, endpoint_config));
 
-    // --- Register Device and Start Zigbee Stack ---
+    // --- Register and start ---
     ESP_ERROR_CHECK(esp_zb_device_register(endpoints));
-    esp_zb_core_action_handler_register(zb_action_handler); // Register the callback dispatcher.
+    esp_zb_core_action_handler_register(zb_action_handler);
     register_threshold_validation();
     ESP_ERROR_CHECK(esp_zb_set_primary_network_channel_set(ESP_ZB_PRIMARY_CHANNEL_MASK));
 
 
     ESP_LOGI(TAG, "Starting Zigbee stack...");
-    ESP_ERROR_CHECK(esp_zb_start(false)); // Start the Zigbee stack. `false` means it won't auto-start commissioning.
+    // false: no autostart. Commissioning begins from esp_zb_app_signal_handler() on SKIP_STARTUP.
+    ESP_ERROR_CHECK(esp_zb_start(false));
     ESP_LOGI(TAG, "Zigbee stack started, waiting for network events...");
 
 
-    // --- Application Task and Main Loop ---
-    // Create a queue to pass voltage data between tasks.
+    // --- Measurement task and main loop ---
     voltage_queue = xQueueCreate(4, sizeof(float));
-    // Create the task that will periodically measure the voltage.
     xTaskCreate(voltage_measurement_task, "voltage_measurement", 4096, NULL, 2, NULL);
 
-    // This is the main application loop.
+    // Each pass waits up to 50 ms for a reading, then runs one stack iteration.
+    // That timeout bounds Zigbee latency; keep it short.
     while (1) {
 
         float battery_voltage;
-        // Wait for a new voltage reading from the queue.
         if (xQueueReceive(voltage_queue, &battery_voltage, pdMS_TO_TICKS(50))) {
             ESP_LOGI(TAG, "Battery Voltage: %.2f V", battery_voltage);
 
-            // Fetch dynamic thresholds from Zigbee attribute storage (units of 100mV)
-            // Unfortunately the stack does not update using the pointers we have already given it
+            // Re-read the thresholds each time: the coordinator may have changed them,
+            // and the stack keeps its own copy rather than the locals registered above.
             battery_low_threshold = read_zcl_attribute_uint8(HA_ESP_VOLTAGE_SENSOR_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID);
             battery_threshold1 = read_zcl_attribute_uint8(HA_ESP_VOLTAGE_SENSOR_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID);
 
-            // Belt and braces in case a write bypassed the pre-write check.
+            // Backstop in case a write got past register_threshold_validation().
             if (!THRESHOLD_IN_RANGE(battery_low_threshold)) {
                 ESP_LOGW(TAG, "Min Threshold %d out of range, using default", battery_low_threshold);
                 battery_low_threshold = DEFAULT_CRITICAL_100MV;
@@ -362,7 +329,8 @@ void app_main(void)
                 ESP_LOGW(TAG, "Threshold1 %d out of range, using default", battery_threshold1);
                 battery_threshold1 = DEFAULT_LOW_100MV;
             }
-            // An inverted pair collapses the LOW band rather than producing odd states.
+            // Inverted pair: collapse the LOW band instead of rejecting either write.
+            // Lets the user raise both thresholds in either order.
             if (battery_threshold1 < battery_low_threshold) {
                 ESP_LOGW(TAG, "Threshold1 %d below Min Threshold %d, treating as equal", battery_threshold1, battery_low_threshold);
                 battery_threshold1 = battery_low_threshold;
@@ -373,29 +341,25 @@ void app_main(void)
 
             uint32_t current_alarm_state = compute_alarm_state(battery_voltage, min_threshold_v, threshold1_v, previous_alarm_state);
 
-            // Prepare values for Zigbee reporting.
-            // Voltage is reported in tenths of a volt.
+            // Round, don't truncate: 12.19V must read 12.2V, not 12.1V.
             battery_voltage_zb = (uint8_t)lroundf(battery_voltage * 10.0f);
 
-            // Percentage is reported as 0-200 (0-100%), linear between fixed empty and full voltages.
-            // Floor is 1 (0.5%) because Z2M ignores 0.
+            // Linear between EMPTY and FULLY_CHARGED, in 0.5% units. Floor is 1, not 0,
+            // because Z2M ignores a 0 report. Only meaningful at rest: a charging
+            // battery reads 100%.
             battery_percent_zb = (battery_voltage <= EMPTY_VOLTAGE_THRESHOLD) ? 1 :
                               (battery_voltage >= FULLY_CHARGED_VOLTAGE_THRESHOLD) ? 200 :
                               (uint8_t)(((battery_voltage - EMPTY_VOLTAGE_THRESHOLD) /
                               (FULLY_CHARGED_VOLTAGE_THRESHOLD - EMPTY_VOLTAGE_THRESHOLD)) * 200);
             ESP_LOGI(TAG, "Battery Percentage ZB: %d, Battery Voltage ZB: %d, Thresholds: %.1fV/%.1fV", 
                      battery_percent_zb, battery_voltage_zb, min_threshold_v, threshold1_v);
-            
-            // Update both attributes in the Zigbee cluster.
-            // Voltage: Updated but cannot auto-report (SDK limitation - see README.md)
+
+            // Reportable attributes are sent by the stack per configure_reporting().
             set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &battery_voltage_zb);
-            // Percentage: Updated and will auto-report when configured by coordinator
             set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &battery_percent_zb);
 
-            // Update Analog Input PresentValue with the float voltage
             set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT, ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID, &battery_voltage);
 
-            // If the alarm state has changed, log it, update the Zigbee alarm attribute, and notify the coordinator immediately.
             if (current_alarm_state != previous_alarm_state) {
                 previous_alarm_state = current_alarm_state;
                 ESP_LOGI(TAG, "Voltage alarm state changed to: %s",
@@ -403,10 +367,10 @@ void app_main(void)
                          (current_alarm_state == 1) ? "CRITICAL" :
                          (current_alarm_state == 2) ? "LOW" : "UNSUPPORTED");
 
-                // Update local attribute
                 set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_STATE_ID, &current_alarm_state);
 
-                // Send immediate report to coordinator for real-time alarm notification
+                // Report now rather than waiting for the reporting interval. Before joining
+                // this is skipped; the periodic report picks the state up after join.
                 if (zigbee_connected) {
                     esp_err_t ret = esp_zb_zcl_manual_report(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_STATE_ID);
                     if (ret == ESP_OK) {
@@ -416,13 +380,8 @@ void app_main(void)
                     }
                 }
             }
-
-            // Note: Voltage attribute is not reportable in the ESP Zigbee SDK (it's defined as READ_ONLY
-            // without the REPORTING flag, unlike percentage which has READ_ONLY | REPORTING).
-            // The voltage can still be read by the coordinator, but automatic reporting is not supported.
-            // Percentage will report automatically via coordinator configuration.
         }
-        // Allow the Zigbee stack to process its events. This is crucial.
+        // Must run every pass: all network traffic, callbacks and reports happen here.
         esp_zb_stack_main_loop_iteration();
     }
 }
