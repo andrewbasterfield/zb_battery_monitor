@@ -12,7 +12,7 @@
 #define USE_SIMULATED_VOLTAGE 1
 
 // --- Hardware Configuration ---
-#define VOLTAGE_DIVIDER_CHANNEL ADC_CHANNEL_0  // ADC channel connected to the voltage divider (GPIO0)
+#define VOLTAGE_DIVIDER_CHANNEL ADC_CHANNEL_0  // ADC channel connected to the voltage divider (GPIO1 on ESP32-H2)
 #define SAMPLE_COUNT 64                        // Number of ADC samples to average for each measurement
 
 // --- Voltage Divider Configuration ---

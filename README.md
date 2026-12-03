@@ -10,7 +10,7 @@ A Zigbee-enabled battery monitor based on the ESP32-H2. This device monitors 12V
     -   **Battery Percentage:** Automatically reports estimated percentage based on AGM discharge curve (11.8V - 12.8V).
     -   **Battery Voltage (Legacy):** Reports via Power Configuration cluster (requires polling due to SDK limitations).
     -   **Battery Alarms:** Detects and reports Critical Low and Low voltage states with real-time notifications to coordinator.
-    -   **Dynamic Configuration:** Alarm thresholds and masks are configurable via Zigbee and persist across reboots (saved to NVS).
+    -   **Dynamic Configuration:** Alarm thresholds are configurable via Zigbee and persist across reboots (saved to NVS).
 -   **Device Roles:** Configurable as a **Router** (always on, relays messages) or **End Device** (sleeps, low power).
 -   **Simulation Mode:** Includes a software simulation mode for testing without hardware.
 
@@ -80,9 +80,8 @@ Key settings can be modified in the source files:
 
 The device supports changing alarm thresholds at runtime. These settings are saved to non-volatile storage (NVS) and persist after a reboot.
 
--   **`battery_voltage_min_threshold`**: Sets the critical low voltage alarm threshold (unit: 100mV). Example: `118` = 11.8V.
--   **`battery_voltage_threshold1`**: Sets the low voltage warning threshold (unit: 100mV). Example: `122` = 12.2V.
--   **`battery_alarm_mask`**: Configures which alarms are enabled (Bitmask).
+-   **`critical_threshold`**: Critical alarm threshold in volts, 10.0 to 15.0. Default 11.8.
+-   **`low_threshold`**: Low alarm threshold in volts, 10.0 to 15.0. Default 12.2.
 
 To change these, go to the **Exposes** tab in Zigbee2MQTT (or use the Dev Console to write to the `genPowerCfg` cluster).
 

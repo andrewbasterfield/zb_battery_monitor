@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "nvs.h"
+#include <math.h>
 
 #include "zigbee-protocol.h"
 
@@ -14,7 +15,7 @@
 #define TAG "ZB_BATTERY_MONITOR"
 
 // --- Global Variables ---
-static uint32_t previous_alarm_state = 0;            // Current alarm state: 0=OK, 1=LOW, 2=HIGH, 3=CRITICAL
+static uint32_t previous_alarm_state = 0;            // batteryAlarmState bitmap: 0=OK, ALARM_LOW, ALARM_CRITICAL
 
 static QueueHandle_t voltage_queue;                // FreeRTOS queue to pass voltage readings from measurement task to main loop
 
@@ -58,6 +59,50 @@ static uint8_t read_zcl_attribute_uint8(uint8_t endpoint, uint16_t cluster_id, u
         return *(uint8_t *)attr->data_p;
     }
     return 0; // Default or error value
+}
+
+/**
+ * @brief Writes a local server attribute, logging failures instead of aborting.
+ *
+ * esp_zb_zcl_set_attribute_val() returns a ZCL status, not an esp_err_t, so it
+ * must not be wrapped in ESP_ERROR_CHECK. A failed update skips one reading.
+ */
+static void set_zcl_attribute(uint16_t cluster_id, uint16_t attr_id, void *value) {
+    esp_zb_zcl_status_t status = esp_zb_zcl_set_attribute_val(HA_ESP_VOLTAGE_SENSOR_ENDPOINT, cluster_id,
+                                                               ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, attr_id, value, false);
+    if (status != ESP_ZB_ZCL_STATUS_SUCCESS) {
+        ESP_LOGW(TAG, "Set attribute 0x%04x on cluster 0x%04x failed: ZCL status 0x%02x", attr_id, cluster_id, status);
+    }
+}
+
+#define ALARM_CRITICAL (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_VOLTAGE_LOW) // Bit 0
+#define ALARM_LOW      (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_ALARM1)      // Bit 1 (Z2M also treats as low)
+
+/**
+ * @brief Maps a voltage to a batteryAlarmState bitmap, with hysteresis.
+ *
+ * Alarms raise as soon as voltage drops below a threshold, but only clear once
+ * it rises ALARM_HYSTERESIS_V above it. Stops noise near a threshold from
+ * toggling the alarm, and sending a report, on every reading.
+ *
+ * @param voltage Measured voltage.
+ * @param critical_v Critical threshold (batteryVoltageMinThreshold).
+ * @param low_v Low threshold (batteryVoltageThreshold1).
+ * @param prev_state Alarm state from the previous reading.
+ * @return ALARM_CRITICAL, ALARM_LOW or 0.
+ */
+static uint32_t compute_alarm_state(float voltage, float critical_v, float low_v, uint32_t prev_state)
+{
+    float critical_exit = (prev_state == ALARM_CRITICAL) ? critical_v + ALARM_HYSTERESIS_V : critical_v;
+    float low_exit = (prev_state != 0) ? low_v + ALARM_HYSTERESIS_V : low_v;
+
+    if (voltage < critical_exit) {
+        return ALARM_CRITICAL;
+    }
+    if (voltage < low_exit) {
+        return ALARM_LOW;
+    }
+    return 0;
 }
 
 // --- Zigbee Device Mode ---
@@ -198,37 +243,40 @@ void app_main(void)
     // Open NVS to load stored thresholds
     // Namespace: "storage"
     // Keys:
-    //  - "alarm_mask" (u8): Bitmask for alarm configuration
     //  - "min_thresh" (u8): Critical voltage threshold (units of 100mV)
     //  - "thresh1"    (u8): Warning voltage threshold (units of 100mV)
     nvs_handle_t my_handle;
     esp_err_t err = nvs_open("storage", NVS_READWRITE, &my_handle);
     
     // Default values
-    uint8_t alarm_mask_zb = (1 << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_VOLTAGE_LOW) | (1 << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_ALARM1);
-    uint8_t battery_low_threshold = 10 * CRITICAL_LOW_VOLTAGE_THRESHOLD;
-    uint8_t battery_threshold1 = 10 * LOW_VOLTAGE_THRESHOLD;
+    uint8_t battery_low_threshold = DEFAULT_CRITICAL_100MV;
+    uint8_t battery_threshold1 = DEFAULT_LOW_100MV;
 
     if (err == ESP_OK) {
         uint8_t stored_val;
-        if (nvs_get_u8(my_handle, "alarm_mask", &stored_val) == ESP_OK) {
-             alarm_mask_zb = stored_val;
-             ESP_LOGI(TAG, "Loaded Alarm Mask from NVS: 0x%02x", alarm_mask_zb);
-        }
+        // Stored thresholds may predate validation; ignore anything out of range.
         if (nvs_get_u8(my_handle, "min_thresh", &stored_val) == ESP_OK) {
-             battery_low_threshold = stored_val;
-             ESP_LOGI(TAG, "Loaded Min Threshold from NVS: %d", battery_low_threshold);
+            if (THRESHOLD_IN_RANGE(stored_val)) {
+                battery_low_threshold = stored_val;
+                ESP_LOGI(TAG, "Loaded Min Threshold from NVS: %d", battery_low_threshold);
+            } else {
+                ESP_LOGW(TAG, "Ignoring out-of-range Min Threshold in NVS: %d", stored_val);
+            }
         }
         if (nvs_get_u8(my_handle, "thresh1", &stored_val) == ESP_OK) {
-             battery_threshold1 = stored_val;
-             ESP_LOGI(TAG, "Loaded Threshold1 from NVS: %d", battery_threshold1);
+            if (THRESHOLD_IN_RANGE(stored_val)) {
+                battery_threshold1 = stored_val;
+                ESP_LOGI(TAG, "Loaded Threshold1 from NVS: %d", battery_threshold1);
+            } else {
+                ESP_LOGW(TAG, "Ignoring out-of-range Threshold1 in NVS: %d", stored_val);
+            }
         }
         nvs_close(my_handle);
     } else {
         ESP_LOGW(TAG, "Error (%s) opening NVS handle!", esp_err_to_name(err));
     }
 
-    // Add attributes for battery voltage, percentage, alarm mask, and threshold.
+    // Add attributes for battery voltage, percentage, thresholds and alarm state.
     // NOTE: Battery voltage is added but cannot be configured for automatic reporting due to SDK limitation.
     // The SDK defines BATTERY_VOLTAGE as READ_ONLY without the REPORTING flag, unlike BATTERY_PERCENTAGE_REMAINING
     // which includes READ_ONLY | REPORTING. See README.md for details.
@@ -238,8 +286,6 @@ void app_main(void)
     uint8_t battery_percent_zb = 100; // Initial value
     // Battery percentage supports automatic reporting and will be configured by the coordinator.
     ESP_ERROR_CHECK(esp_zb_power_config_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &battery_percent_zb));
-
-    ESP_ERROR_CHECK(esp_zb_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_MASK_ID, ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &alarm_mask_zb));
 
     ESP_ERROR_CHECK(esp_zb_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID, ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &battery_low_threshold));
 
@@ -279,6 +325,7 @@ void app_main(void)
     // --- Register Device and Start Zigbee Stack ---
     ESP_ERROR_CHECK(esp_zb_device_register(endpoints));
     esp_zb_core_action_handler_register(zb_action_handler); // Register the callback dispatcher.
+    register_threshold_validation();
     ESP_ERROR_CHECK(esp_zb_set_primary_network_channel_set(ESP_ZB_PRIMARY_CHANNEL_MASK));
 
 
@@ -306,45 +353,47 @@ void app_main(void)
             battery_low_threshold = read_zcl_attribute_uint8(HA_ESP_VOLTAGE_SENSOR_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID);
             battery_threshold1 = read_zcl_attribute_uint8(HA_ESP_VOLTAGE_SENSOR_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID);
 
+            // Belt and braces in case a write bypassed the pre-write check.
+            if (!THRESHOLD_IN_RANGE(battery_low_threshold)) {
+                ESP_LOGW(TAG, "Min Threshold %d out of range, using default", battery_low_threshold);
+                battery_low_threshold = DEFAULT_CRITICAL_100MV;
+            }
+            if (!THRESHOLD_IN_RANGE(battery_threshold1)) {
+                ESP_LOGW(TAG, "Threshold1 %d out of range, using default", battery_threshold1);
+                battery_threshold1 = DEFAULT_LOW_100MV;
+            }
+            // An inverted pair collapses the LOW band rather than producing odd states.
+            if (battery_threshold1 < battery_low_threshold) {
+                ESP_LOGW(TAG, "Threshold1 %d below Min Threshold %d, treating as equal", battery_threshold1, battery_low_threshold);
+                battery_threshold1 = battery_low_threshold;
+            }
+
             float min_threshold_v = battery_low_threshold / 10.0f;
             float threshold1_v = battery_threshold1 / 10.0f;
 
-            // Determine the current voltage state and set appropriate alarm bitmask.
-            // The batteryAlarmState attribute uses bitmasks:
-            // - Bit 0 (0x01): Battery voltage too low
-            // - Bits 1-3: Alarm1, Alarm2, Alarm3 (also treated as low by zigbee2mqtt)
-            // High voltage states should have no bits set (0x00).
-            uint32_t current_alarm_state;
-
-            if (battery_voltage < min_threshold_v) {
-                current_alarm_state = (1 << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_VOLTAGE_LOW); // Bit 0
-            } else if (battery_voltage < threshold1_v) {
-                current_alarm_state = (1 << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_ALARM1); // Bit 1
-            } else {
-                current_alarm_state = 0x00; // OK, no alarm bits set
-            }
+            uint32_t current_alarm_state = compute_alarm_state(battery_voltage, min_threshold_v, threshold1_v, previous_alarm_state);
 
             // Prepare values for Zigbee reporting.
             // Voltage is reported in tenths of a volt.
-            battery_voltage_zb = (uint8_t)(battery_voltage * 10.0f);
+            battery_voltage_zb = (uint8_t)lroundf(battery_voltage * 10.0f);
 
-            // Percentage is reported as 0-200 (0-100%).
-            // Use min_threshold_v for the 0% calculation base
-            battery_percent_zb = (battery_voltage <= min_threshold_v) ? 1 :
+            // Percentage is reported as 0-200 (0-100%), linear between fixed empty and full voltages.
+            // Floor is 1 (0.5%) because Z2M ignores 0.
+            battery_percent_zb = (battery_voltage <= EMPTY_VOLTAGE_THRESHOLD) ? 1 :
                               (battery_voltage >= FULLY_CHARGED_VOLTAGE_THRESHOLD) ? 200 :
-                              (uint8_t)(((battery_voltage - min_threshold_v) /
-                              (FULLY_CHARGED_VOLTAGE_THRESHOLD - min_threshold_v)) * 200);
+                              (uint8_t)(((battery_voltage - EMPTY_VOLTAGE_THRESHOLD) /
+                              (FULLY_CHARGED_VOLTAGE_THRESHOLD - EMPTY_VOLTAGE_THRESHOLD)) * 200);
             ESP_LOGI(TAG, "Battery Percentage ZB: %d, Battery Voltage ZB: %d, Thresholds: %.1fV/%.1fV", 
                      battery_percent_zb, battery_voltage_zb, min_threshold_v, threshold1_v);
             
             // Update both attributes in the Zigbee cluster.
             // Voltage: Updated but cannot auto-report (SDK limitation - see README.md)
-            ESP_ERROR_CHECK(esp_zb_zcl_set_attribute_val(HA_ESP_VOLTAGE_SENSOR_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &battery_voltage_zb, false));
+            set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &battery_voltage_zb);
             // Percentage: Updated and will auto-report when configured by coordinator
-            ESP_ERROR_CHECK(esp_zb_zcl_set_attribute_val(HA_ESP_VOLTAGE_SENSOR_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &battery_percent_zb, false));
+            set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &battery_percent_zb);
 
             // Update Analog Input PresentValue with the float voltage
-            ESP_ERROR_CHECK(esp_zb_zcl_set_attribute_val(HA_ESP_VOLTAGE_SENSOR_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID, &battery_voltage, false));
+            set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT, ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID, &battery_voltage);
 
             // If the alarm state has changed, log it, update the Zigbee alarm attribute, and notify the coordinator immediately.
             if (current_alarm_state != previous_alarm_state) {
@@ -355,7 +404,7 @@ void app_main(void)
                          (current_alarm_state == 2) ? "LOW" : "UNSUPPORTED");
 
                 // Update local attribute
-                ESP_ERROR_CHECK(esp_zb_zcl_set_attribute_val(HA_ESP_VOLTAGE_SENSOR_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_STATE_ID, &current_alarm_state, false));
+                set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_STATE_ID, &current_alarm_state);
 
                 // Send immediate report to coordinator for real-time alarm notification
                 if (zigbee_connected) {

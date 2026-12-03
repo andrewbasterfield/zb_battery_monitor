@@ -17,6 +17,46 @@ bool zigbee_connected = false;
 #define TAG "ZB_BATTERY_MONITOR_ZIGBEE"
 #define COORDINATOR_ADDR 0x0000
 
+/**
+ * @brief Pre-write check for the Power Configuration cluster.
+ *
+ * Range check only. Ordering between the two thresholds is handled where they
+ * are used, so raising both does not depend on which one is written first.
+ */
+static signed int power_config_check_value(uint16_t attr_id, uint8_t endpoint, uint8_t *value)
+{
+    if (attr_id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID ||
+        attr_id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID) {
+        if (!value || !THRESHOLD_IN_RANGE(*value)) {
+            ESP_LOGW(TAG, "Rejected write to attribute 0x%04x: %d outside %d-%d",
+                     attr_id, value ? *value : -1, THRESHOLD_MIN_100MV, THRESHOLD_MAX_100MV);
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    return ESP_OK;
+}
+
+// No-op. The SDK rejects a NULL write_attr_cb with ESP_ERR_INVALID_ARG (seen in
+// esp-zigbee-lib 1.6.8 disassembly). Persistence happens in zb_attribute_handler.
+static void power_config_write_attr(uint8_t endpoint, uint16_t attr_id, uint8_t *new_value, uint16_t manuf_code)
+{
+}
+
+void register_threshold_validation(void)
+{
+    esp_zb_zcl_custom_cluster_handlers_t handlers = {
+        .cluster_id = ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+        .cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+        .check_value_cb = power_config_check_value,
+        .write_attr_cb = power_config_write_attr,
+    };
+    // Not fatal: the NVS load and measurement loop range-check thresholds as well.
+    esp_err_t err = esp_zb_zcl_custom_cluster_handlers_update(handlers);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Threshold write validation not registered: %s", esp_err_to_name(err));
+    }
+}
+
 static void retry_steering_cb(uint8_t param)
 {
     ESP_LOGI(TAG, "Retrying network steering...");
@@ -32,27 +72,34 @@ static void bind_callback(esp_zb_zdp_status_t zdo_status, void *user_ctx) {
     free(bind_req);
 }
 
-static void configure_binding() {
-    esp_zb_zdo_bind_req_param_t *bind_req = (esp_zb_zdo_bind_req_param_t *)calloc(1, sizeof(esp_zb_zdo_bind_req_param_t));
+static void bind_cluster_to_coordinator(uint16_t cluster_id) {
+    esp_zb_zdo_bind_req_param_t *bind_req = calloc(1, sizeof(esp_zb_zdo_bind_req_param_t));
+    if (!bind_req) {
+        ESP_LOGE(TAG, "Out of memory binding cluster 0x%04x", cluster_id);
+        return;
+    }
     bind_req->req_dst_addr = esp_zb_get_short_address();
     bind_req->src_endp = HA_ESP_VOLTAGE_SENSOR_ENDPOINT;
     bind_req->dst_endp = HA_ESP_VOLTAGE_SENSOR_ENDPOINT;
-    bind_req->cluster_id = ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG;
+    bind_req->cluster_id = cluster_id;
     bind_req->dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
-    ESP_ERROR_CHECK(esp_zb_ieee_address_by_short(COORDINATOR_ADDR, bind_req->dst_address_u.addr_long));
+
+    // The coordinator's IEEE may not be in the address table straight after joining.
+    // Skip rather than abort; the coordinator sets up its own binding during interview.
+    esp_err_t err = esp_zb_ieee_address_by_short(COORDINATOR_ADDR, bind_req->dst_address_u.addr_long);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Coordinator IEEE unknown (%s), skipping bind for cluster 0x%04x",
+                 esp_err_to_name(err), cluster_id);
+        free(bind_req);
+        return;
+    }
     esp_zb_get_long_address(bind_req->src_address);
     esp_zb_zdo_device_bind_req(bind_req, bind_callback, bind_req);
+}
 
-    // Bind Analog Input Cluster
-    esp_zb_zdo_bind_req_param_t *bind_req_analog = (esp_zb_zdo_bind_req_param_t *)calloc(1, sizeof(esp_zb_zdo_bind_req_param_t));
-    bind_req_analog->req_dst_addr = esp_zb_get_short_address();
-    bind_req_analog->src_endp = HA_ESP_VOLTAGE_SENSOR_ENDPOINT;
-    bind_req_analog->dst_endp = HA_ESP_VOLTAGE_SENSOR_ENDPOINT;
-    bind_req_analog->cluster_id = ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT;
-    bind_req_analog->dst_addr_mode = ESP_ZB_ZDO_BIND_DST_ADDR_MODE_64_BIT_EXTENDED;
-    ESP_ERROR_CHECK(esp_zb_ieee_address_by_short(COORDINATOR_ADDR, bind_req_analog->dst_address_u.addr_long));
-    esp_zb_get_long_address(bind_req_analog->src_address);
-    esp_zb_zdo_device_bind_req(bind_req_analog, bind_callback, bind_req_analog);
+static void configure_binding(void) {
+    bind_cluster_to_coordinator(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG);
+    bind_cluster_to_coordinator(ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT);
 }
 
 /**
@@ -247,7 +294,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
  * writes to an attribute on this device.
  * 
  * It intercepts writes to the Power Configuration cluster attributes to implement
- * data persistence. When a threshold or alarm mask is updated remotely, this
+ * data persistence. When a threshold is updated remotely, this
  * handler saves the new value to Non-Volatile Storage (NVS) so it can be 
  * restored after a reboot.
  *
@@ -266,8 +313,7 @@ static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t 
 
     // Persistence Logic: Intercept writes to Power Configuration Cluster
     if (message->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG) {
-        if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_MASK_ID ||
-            message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID ||
+        if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID ||
             message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID) {
 
             nvs_handle_t my_handle;
@@ -278,8 +324,7 @@ static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t 
                 const char* key = "";
                 
                 // Map Attribute ID to NVS Key
-                if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_MASK_ID) key = "alarm_mask";
-                else if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID) key = "min_thresh";
+                if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID) key = "min_thresh";
                 else if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID) key = "thresh1";
 
                 // Save to NVS

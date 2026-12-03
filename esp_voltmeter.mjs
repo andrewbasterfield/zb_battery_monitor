@@ -1,6 +1,9 @@
 import * as m from 'zigbee-herdsman-converters/lib/modernExtend';
 import { presets as e, access as ea } from 'zigbee-herdsman-converters/lib/exposes';
 
+// Z2M key -> genPowerCfg attribute
+const thresholdAttrs = {critical_threshold: 'batteryVoltMinThres', low_threshold: 'batteryVoltThres1'};
+
 export default {
     zigbeeModel: ['esp32h2'],
     model: 'esp32h2',
@@ -27,49 +30,48 @@ export default {
                 }
             },
         }),
-        m.numeric({
+        m.enumLookup({
             name: 'battery_alarm_state',
             cluster: 'genPowerCfg',
             attribute: 'batteryAlarmState',
-            description: 'Battery Alarm State',
-            access: 'STATE_GET',
-        }),
-        m.numeric({
-            name: 'battery_alarm_mask',
-            cluster: 'genPowerCfg',
-            attribute: 'batteryAlarmMask',
-            description: 'Battery Alarm Mask',
+            // Firmware sets one bit at a time: bit 0 = critical (below min threshold), bit 1 = low (below threshold1)
+            lookup: {ok: 0, critical: 1, low: 2},
+            description: 'Battery alarm: ok, low (below threshold 1) or critical (below minimum threshold)',
             access: 'STATE_GET',
         }),
         {
             isModernExtend: true,
             exposes: [
-                e.numeric('battery_voltage_min_threshold', ea.ALL).withUnit('100mV').withDescription('Battery Voltage Minimum Threshold'),
-                e.numeric('battery_voltage_threshold1', ea.ALL).withUnit('100mV').withDescription('Battery Voltage Threshold 1'),
+                // Device stores 100mV units (118 = 11.8V); exposed in volts. Range matches firmware (100-150).
+                e.numeric('critical_threshold', ea.ALL).withUnit('V').withValueMin(10).withValueMax(15).withValueStep(0.1)
+                    .withDescription('Critical alarm below this voltage'),
+                e.numeric('low_threshold', ea.ALL).withUnit('V').withValueMin(10).withValueMax(15).withValueStep(0.1)
+                    .withDescription('Low alarm below this voltage'),
             ],
             fromZigbee: [{
                 cluster: 'genPowerCfg',
                 type: ['attributeReport', 'readResponse'],
                 convert: (model, msg, publish, options, meta) => {
                     const payload = {};
-                    if (msg.data['batteryVoltMinThres'] !== undefined) payload.battery_voltage_min_threshold = msg.data['batteryVoltMinThres'];
-                    if (msg.data['batteryVoltThres1'] !== undefined) payload.battery_voltage_threshold1 = msg.data['batteryVoltThres1'];
+                    for (const [key, attr] of Object.entries(thresholdAttrs)) {
+                        if (msg.data[attr] !== undefined) payload[key] = msg.data[attr] / 10;
+                    }
                     return payload;
                 },
             }],
             toZigbee: [{
-                key: ['battery_voltage_min_threshold', 'battery_voltage_threshold1'],
+                key: Object.keys(thresholdAttrs),
                 convertGet: async (entity, key, meta) => {
-                    const lookup = {'battery_voltage_min_threshold': 'batteryVoltMinThres', 'battery_voltage_threshold1': 'batteryVoltThres1'};
-                    await entity.read('genPowerCfg', [lookup[key]]);
+                    await entity.read('genPowerCfg', [thresholdAttrs[key]]);
                 },
                 convertSet: async (entity, key, value, meta) => {
-                    const lookup = {'battery_voltage_min_threshold': 'batteryVoltMinThres', 'battery_voltage_threshold1': 'batteryVoltThres1'};
-                    await entity.write('genPowerCfg', {[lookup[key]]: value});
+                    const raw = Math.round(Number(value) * 10);
+                    await entity.write('genPowerCfg', {[thresholdAttrs[key]]: raw});
+                    return {state: {[key]: raw / 10}};
                 },
             }],
             configure: [
-                m.setupConfigureForReading('genPowerCfg', ['batteryVoltMinThres', 'batteryVoltThres1', 'batteryAlarmMask']),
+                m.setupConfigureForReading('genPowerCfg', ['batteryVoltMinThres', 'batteryVoltThres1']),
             ],
         },
         m.numeric({
