@@ -20,15 +20,78 @@ A Zigbee-enabled battery monitor based on the ESP32-H2. This device monitors 12V
 -   **Voltage Divider:** A resistive voltage divider to scale the 12V-15V battery voltage down to the ESP32's ADC range (0-3.3V).
     -   Default configuration assumes a ratio of ~5.7 (e.g., 47kΩ / 10kΩ).
 
+## Wiring
+
+This section shows how to connect the board to a 12V car battery. Cars produce voltage spikes: cranking, alternator ripple and load-dump transients can reach 40V or more. Both the power path and the sense line need protection.
+
+### Power Path
+
+```
+                        +12V_F (to sense line)
+                        ^
+             F1 0.5-1A  │            D1 Schottky       ┌──────────────┐
+ BATT + ────[ FUSE ]────┴──────┬──────────>|───────────┤ VIN     VOUT ├──── ESP32-H2 3V3 / 5V
+        (near battery)         │                       │     BUCK     │
+                             ──┴──                     │  36V+ input  │
+                              /_\  D2 TVS              │              │
+                               │   SMBJ24A        ┌────┤ GND          │
+                               │                  │    └──────────────┘
+                               │                  │
+ BATT − ───────────────────────┴──────────────────┴─────────────────────── ESP32-H2 GND
+```
+
+> [!IMPORTANT]
+> Take the sense line (`+12V_F`) from the fused +12V **before** the reverse-polarity diode D1. If you take it after D1, readings will be 0.3-0.7V low.
+
+### Sense Line
+
+```
+     +12V_F
+        │
+       ┌┴┐
+       │ │ R1
+       │ │ 47kΩ 1%
+       └┬┘                       R3 1kΩ
+        ├───────────────┬───────[  R  ]─────┬───── GPIO1 (ADC1_CH0)
+       ┌┴┐              │                   │
+       │ │ R2         ──┴──               ──┴──  D3 3.3V zener
+       │ │ 10kΩ 1%    ──┬──  C1 100nF      /_\   (or BAT54S
+       └┬┘              │                   │     to 3V3/GND)
+        │               │                   │
+ GND ───┴───────────────┴───────────────────┴───── ESP32-H2 GND
+```
+
+With 47k/10k (ratio 5.7), 16V at the battery becomes about 2.8V at the pin. This keeps the pin within the ADC's 12dB attenuation range.
+
+### Parts
+
+| Part | Purpose |
+|---|---|
+| Fuse (0.5-1A) at the battery | A car battery can deliver hundreds of amps. Without a fuse, a pinched wire is a fire risk. |
+| TVS diode (e.g. SMBJ24A) | Absorbs cranking and load-dump spikes. |
+| Reverse-polarity protection | Survives swapped leads. A Schottky diode is simplest; a P-MOSFET wastes less power. |
+| Buck converter | Use a buck rated for 36V input or more, with low quiescent current. Don't use a linear regulator from 12V. A 12V-to-5V USB car adapter feeding the 5V pin also works. |
+| 47k / 10k divider | Scales battery voltage down to the ADC range. Use 1% resistors. |
+| 100nF across R2 | Filters ripple and gives the ADC a low-impedance source to sample. |
+| 1k series resistor + clamp | Protects GPIO1 during spikes. At 40V, the pin would otherwise see about 7V. |
+
+### Notes
+
+-   **Common ground:** battery negative and ESP32-H2 GND must be connected together.
+-   **Parked-car drain:** the divider draws about 0.2mA. Router mode (`ROUTER_MODE 1`) keeps the radio on and draws roughly 20-30mA, about 0.5-0.7Ah/day. Use End Device mode on a car that sits. Dev boards also waste several mA on their LDO, USB-UART chip and power LED.
+-   **Before deploying:** confirm `USE_SIMULATED_VOLTAGE` is `0` in `main/adc-sensor.c` (default). Then compare the reported voltage with a multimeter at the battery terminals, and adjust `VOLTAGE_DIVIDER_RATIO` until they match.
+-   **Bench test first:** step a variable bench supply from 11V to 15V to check readings and alarm thresholds before connecting to the car.
+
 ## Software Requirements
 
 -   **ESP-IDF:** Version 5.1 or newer (required for ESP32-H2 and Zigbee support).
 
 ## Project Structure
 
--   `main/zb_battery_monitor.c`: Main application logic. Handles Zigbee stack initialization, the main event loop, and attribute updates.
+-   `main/zb_battery_monitor.c`: Main application logic. Handles power management, Zigbee stack initialization (`esp_zb_task`), measurement task, and attribute updates.
 -   `main/adc-sensor.c` / `.h`: Handles ADC initialization, calibration, and reading. Includes a voltage simulation mode.
--   `main/zigbee-protocol.c` / `.h`: Manages Zigbee stack configuration, binding, and callbacks. Note: Reporting configuration is handled by the coordinator.
+-   `main/led-status.c` / `.h`: Onboard WS2812 RGB status LED controller (GPIO8) with light-sleep-safe RMT TX.
+-   `main/zigbee-protocol.c` / `.h`: Manages Zigbee stack configuration, binding, reporting setup, sleep signal handling, and callbacks.
 -   `main/idf_component.yml`: Project dependencies (`esp-zigbee-lib`, `esp-zboss-lib`).
 -   `esp_voltmeter.mjs`: Custom zigbee2mqtt converter file. Copy this to your zigbee2mqtt `external_converters` directory.
 
@@ -56,25 +119,42 @@ A Zigbee-enabled battery monitor based on the ESP32-H2. This device monitors 12V
     ```bash
     idf.py flash monitor
     ```
+    > [!NOTE]
+    > In End Device mode, ESP32-H2 light sleep disconnects USB-Serial-JTAG once the device sleeps. `idf.py monitor` will drop after startup/joining, and reflashing later may require holding **BOOT**, pressing **RESET**, then running `idf.py flash`.
 
 ## Configuration
 
 Key settings can be modified in the source files:
 
 **`main/zb_battery_monitor.c`:**
--   `ROUTER_MODE`: Set to `1` for Router (mains powered), `0` for End Device (battery powered).
+-   `ROUTER_MODE`: Set to `0` for Sleepy End Device (default, light sleep enabled) or `1` for Router (also requires `CONFIG_ZB_ZCZR=y` instead of `CONFIG_ZB_ZED=y` in `sdkconfig.defaults`).
 -   `custom_ieee_addr`: Set a custom MAC address if needed.
 
 **`main/adc-sensor.c`:**
--   `USE_SIMULATED_VOLTAGE`: Set to `1` to simulate voltage readings (for testing without a voltage divider), `0` to use real ADC.
--   `VOLTAGE_DIVIDER_CHANNEL`: The ADC channel used (default `ADC_CHANNEL_0`). *Note: Check your specific board's pinout for the corresponding GPIO.*
+-   `USE_SIMULATED_VOLTAGE`: Default `0` (real ADC). Set to `1` to simulate voltage readings without a voltage divider.
+-   `VOLTAGE_DIVIDER_CHANNEL`: The ADC channel used (default `ADC_CHANNEL_0`, GPIO1 on ESP32-H2).
 -   `VOLTAGE_DIVIDER_RATIO`: Adjust this float value to match your specific resistor values.
 
 **`main/zigbee-protocol.h`:**
 -   `CRITICAL_LOW_VOLTAGE_THRESHOLD`: Default 11.8V (configurable via Zigbee).
 -   `LOW_VOLTAGE_THRESHOLD`: Default 12.2V (configurable via Zigbee).
 -   `FULLY_CHARGED_VOLTAGE_THRESHOLD`: 12.8V - Reference point for 100% charge calculation.
--   `MEASUREMENT_INTERVAL_MS`: How often to read the sensor.
+-   `MEASUREMENT_INTERVAL_MS`: How often to read the sensor (default `60000` ms / 60s).
+-   `ED_KEEP_ALIVE`: Parent poll interval in ms (default `5000` ms / 5s; keeps Z2M threshold writes within the ~7.6s parent buffer window while keeping the radio asleep >99% of the time).
+
+## Status LED Contract
+
+The firmware drives the onboard WS2812 RGB LED on **GPIO8** (standard on ESP32-H2-MINI-1-N4 dev boards). RMT is enabled only for the ~30 µs frame update and immediately disabled so light sleep is never blocked.
+
+| Priority | State / Event | Color & Pattern |
+| --- | --- | --- |
+| 1 | **Zigbee Identify** (from Z2M `identify`) | Fast **white** blink (150 ms on / 150 ms off) until identify ends |
+| 2 | **Joining / disconnected** | Slow **blue** pulse (200 ms on / 1800 ms off) |
+| 3 | **Activity pulse** (measurement, join complete, threshold write) | Single **200 ms** flash — **green** (`OK` / joined / config saved), **amber** (`LOW`), **red** (`CRITICAL`) |
+| 4 | **Idle / sleeping** | **OFF** |
+
+> [!NOTE]
+> The separate red **PWR** LED on ESP32-H2-MINI-1-N4 dev boards is hardwired directly to the 3.3 V rail and stays on whenever the board has power; it cannot be turned off in firmware (physically remove it or its series resistor for minimum parked-car draw).
 
 ## Dynamic Configuration (Zigbee2MQTT)
 
@@ -87,16 +167,16 @@ To change these, go to the **Exposes** tab in Zigbee2MQTT (or use the Dev Consol
 
 ## How It Works
 
-1.  **Initialization:** The app initializes NVS, loads stored thresholds (or defaults), sets up the ADC, and starts the Zigbee stack.
-2.  **Zigbee Setup:** It registers a "Power Configuration" cluster with voltage, percentage, and configurable threshold attributes.
-3.  **Measurement Loop:** A FreeRTOS task (`voltage_measurement_task`) wakes up periodically to read the voltage.
-4.  **Data Processing:** The raw voltage is converted to a percentage and checked against the *current* alarm thresholds.
-5.  **Persistence:** If you update a threshold via Zigbee, the device intercepts the write command, updates the active value, and saves it to NVS.
+1.  **Initialization:** The app initializes NVS, configures ESP-IDF power management (light sleep + tickless idle in End Device mode), sets up the ADC, loads stored thresholds (or defaults), and starts the Zigbee stack in a dedicated task (`esp_zb_task`).
+2.  **Zigbee Setup:** It registers Basic, Identify, Power Configuration, and Analog Input clusters, then configures binding and reporting once joined.
+3.  **Measurement & Sleep Loop:** Between events, the ESP32-H2 enters light sleep (CPU and flash powered down, radio off). It wakes briefly every `ED_KEEP_ALIVE` (5s) to poll its Zigbee parent, and every `MEASUREMENT_INTERVAL_MS` (60s) in `voltage_measurement_task` to read the ADC and update attributes.
+4.  **Data Processing:** The raw voltage is converted to a percentage (11.8V–12.8V) and checked against the *current* alarm thresholds with 0.1V hysteresis.
+5.  **Persistence:** If you update a threshold via Zigbee, the device picks up the write on its next parent poll, updates the active value, and saves it to NVS.
 6.  **Reporting:**
-    -   **Battery Percentage:** Automatically reports to the coordinator (min 5s, max 60s, change ≥1%).
-    -   **Battery Alarm State:** Automatically reports when voltage crosses thresholds (min 1s, max 300s). Immediate manual report sent to coordinator for real-time notification.
-    -   **Analog Voltage:** Continuously reports from Analog Input cluster (min 5s, max 60s, change ≥0.1V).
-    -   **Battery Voltage (Legacy):** Updated locally but cannot auto-report due to SDK limitation.
+    -   **Battery Percentage:** Automatically reports to the coordinator (min 60s, max 600s, change ≥1%).
+    -   **Battery Alarm State:** Automatically reports when voltage crosses thresholds (min 5s, max 900s). Immediate manual report sent to coordinator on state change.
+    -   **Analog Voltage:** Automatically reports from Analog Input cluster (min 60s, max 600s, change ≥0.1V).
+    -   **Battery Voltage (Legacy):** Updated locally every 60s; cannot auto-report due to SDK limitation and is not polled automatically to save power.
 
 ## Zigbee2MQTT Configuration
 
@@ -109,10 +189,12 @@ This project includes a custom converter file (`esp_voltmeter.mjs`) for use with
 2. Restart zigbee2mqtt to load the new converter.
 
 **Converter Configuration:**
-- `battery` - Battery percentage (0-100%) with automatic reporting enabled.
+- `identify` - Flashes the onboard RGB LED white to locate the device (picked up on the next 5 s poll).
+- `battery` - Battery percentage (0-100%) with automatic reporting (60–600s, ≥1% change).
 - `battery_low` - Binary indicator of low battery condition (true when alarm state bits are set).
-- `voltage_analog` - **Primary voltage reading**: Displays precise voltage from Analog Input cluster. Read-only sensor, updates automatically.
-- `voltage` - Legacy voltage attribute in mV (readable but no auto-reporting due to SDK limitation).
+- `battery_alarm_state` - Enum alarm state (`ok`, `low`, `critical`) with automatic reporting (5–900s, plus immediate report on change).
+- `voltage_analog` - **Primary voltage reading**: Displays precise voltage from Analog Input cluster (60–600s, ≥0.1V change). Read-only sensor, updates automatically.
+- `voltage` - Legacy voltage attribute in mV (on-demand read only; not polled to avoid waking the sleeping device).
 
 ## Known Issues
 

@@ -10,25 +10,15 @@ export default {
     vendor: 'ESPRESSIF',
     description: 'Automotive Voltmeter Thingy',
     extend: [
+        m.identify({isSleepy: true}),
         m.battery({
-            voltage: true,                    // expose voltage in mV
+            voltage: true,                    // expose voltage in mV (read on demand; not polled for low power)
             voltageReporting: false,          // disable reporting - SDK doesn't support it for voltage
             percentage: true,
             percentageReporting: true,        // percentage reporting works fine
-            percentageReportingConfig: {min: 5, max: 60, change: 1},
+            percentageReportingConfig: {min: 60, max: 600, change: 1},
             lowStatus: true,                  // enable battery_low from batteryAlarmState
-            lowStatusReportingConfig: {min: 1, max: 300, change: 1},
-        }),
-        m.poll({
-            key: 'legacy_battery_voltage',
-            defaultIntervalSeconds: 60,
-            poll: async (device) => {
-                try {
-                    await device.getEndpoint(1).read('genPowerCfg', ['batteryVoltage']);
-                } catch (error) {
-                    // Fail silently to avoid log spam
-                }
-            },
+            lowStatusReportingConfig: {min: 5, max: 900, change: 1},
         }),
         m.enumLookup({
             name: 'battery_alarm_state',
@@ -82,7 +72,7 @@ export default {
             unit: 'V',
             precision: 2,
             access: 'STATE',  // Read-only sensor that auto-reports changes (not user-editable)
-            reporting: {min: 5, max: 60, change: 0.1},
+            reporting: {min: 60, max: 600, change: 0.1},
         }),
     ],
     meta: {},

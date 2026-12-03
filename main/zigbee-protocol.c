@@ -2,8 +2,9 @@
  * @file zigbee-protocol.c
  * @brief Zigbee network lifecycle, binding, reporting and attribute persistence.
  *
- * Everything here runs in the Zigbee stack context, i.e. inside
- * esp_zb_stack_main_loop_iteration() on the app_main task.
+ * Everything here runs in the Zigbee stack context (under esp_zb_stack_main_loop()
+ * with the stack lock held), except esp_zb_zcl_manual_report() whose callers must
+ * hold esp_zb_lock.
  */
 
 // Works around a circular include in the esp-zigbee-lib headers.
@@ -18,6 +19,7 @@ typedef void (*esp_zb_zcl_command_send_status_callback_t)(esp_zb_zcl_command_sen
 #include "nvs.h"
 
 #include "zigbee-protocol.h"
+#include "led-status.h"
 #include "zcl/esp_zigbee_zcl_command.h"  // Last; see the workaround above
 
 bool zigbee_connected = false;
@@ -138,25 +140,23 @@ void configure_reporting(void) {
             .direction = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
             .attributeID = ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
             .attrType = ESP_ZB_ZCL_ATTR_TYPE_U8,
-            .min_interval = 5,
-            .max_interval = 60,
+            .min_interval = 60,
+            .max_interval = 600,
             .reportable_change = &reportable_change_percentage,
         },
         {
             .direction = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
             .attributeID = ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_STATE_ID,
             .attrType = ESP_ZB_ZCL_ATTR_TYPE_32BITMAP,
-            .min_interval = 1,
-            .max_interval = 300,
+            .min_interval = 5,
+            .max_interval = 900,
             .reportable_change = &reportable_change_alarm,
         },
     };
 
     report_cmd.record_number = sizeof(records) / sizeof(esp_zb_zcl_config_report_record_t);
     report_cmd.record_field = records;
-    esp_zb_lock_acquire(portMAX_DELAY);
     esp_zb_zcl_config_report_cmd_req(&report_cmd);
-    esp_zb_lock_release();
 
     esp_zb_zcl_config_report_cmd_t report_cmd_analog = {
         .zcl_basic_cmd.dst_addr_u.addr_short = esp_zb_get_short_address(),
@@ -173,17 +173,15 @@ void configure_reporting(void) {
             .direction = ESP_ZB_ZCL_REPORT_DIRECTION_SEND,
             .attributeID = ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,
             .attrType = ESP_ZB_ZCL_ATTR_TYPE_SINGLE,
-            .min_interval = 5,
-            .max_interval = 60,
+            .min_interval = 60,
+            .max_interval = 600,
             .reportable_change = &reportable_change_analog,
         },
     };
 
     report_cmd_analog.record_number = sizeof(records_analog) / sizeof(esp_zb_zcl_config_report_record_t);
     report_cmd_analog.record_field = records_analog;
-    esp_zb_lock_acquire(portMAX_DELAY);
     esp_zb_zcl_config_report_cmd_req(&report_cmd_analog);
-    esp_zb_lock_release();
 
     ESP_LOGI(TAG, "Configured reporting for Power Config and Analog Input");
 }
@@ -200,11 +198,7 @@ esp_err_t esp_zb_zcl_manual_report(uint16_t cluster_id, uint16_t attr_id)
         .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI, // Server (us) to client (coordinator)
     };
 
-    esp_zb_lock_acquire(portMAX_DELAY);
-    esp_err_t ret = esp_zb_zcl_report_attr_cmd_req(&report_attr_cmd);
-    esp_zb_lock_release();
-
-    return ret;
+    return esp_zb_zcl_report_attr_cmd_req(&report_attr_cmd);
 }
 
 /**
@@ -230,6 +224,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
         if (err_status == ESP_OK) {
             ESP_LOGI(TAG, "Device started up in %s factory-reset mode",
                      esp_zb_bdb_is_factory_new() ? "" : "non");
+            led_status_set_joining(true);
             if (esp_zb_bdb_is_factory_new()) {
                 ESP_LOGI(TAG, "Factory new device - starting network steering");
                 esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
@@ -249,6 +244,8 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
         if (err_status == ESP_OK) {
             ESP_LOGI(TAG, "Successfully joined network");
             zigbee_connected = true;
+            led_status_set_joining(false);
+            led_status_pulse(LED_PULSE_OK);
             // Device-side reporting so reports flow even if the coordinator never
             // configures them. Z2M overwrites these with its own settings.
             configure_reporting();
@@ -264,9 +261,14 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
             esp_zb_scheduler_alarm(retry_steering_cb, 0, 1000);
         }
         break;
+    case ESP_ZB_COMMON_SIGNAL_CAN_SLEEP:
+        ESP_LOGD(TAG, "Zigbee can sleep");
+        esp_zb_sleep_now();
+        break;
     case ESP_ZB_ZDO_SIGNAL_LEAVE:
         ESP_LOGI(TAG, "Leave network, retrying in 3 seconds...");
         zigbee_connected = false;
+        led_status_set_joining(true);
         esp_zb_scheduler_alarm(retry_steering_cb, 0, 3000);
         break;
     default:
@@ -319,6 +321,8 @@ static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t 
             }
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to save attribute to NVS: %s", esp_err_to_name(err));
+            } else {
+                led_status_pulse(LED_PULSE_OK);
             }
         }
     }
@@ -350,6 +354,17 @@ esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id, const 
     case ESP_ZB_CORE_SET_ATTR_VALUE_CB_ID:
         ret = zb_attribute_handler((esp_zb_zcl_set_attr_value_message_t *)message);
         break;
+    case ESP_ZB_CORE_IDENTIFY_EFFECT_CB_ID: {
+        const esp_zb_zcl_identify_effect_message_t *effect = (const esp_zb_zcl_identify_effect_message_t *)message;
+        ESP_LOGI(TAG, "Identify trigger effect: id=0x%02x variant=0x%02x", effect->effect_id, effect->effect_variant);
+        if (effect->effect_id == ESP_ZB_ZCL_IDENTIFY_EFFECT_ID_STOP ||
+            effect->effect_id == ESP_ZB_ZCL_IDENTIFY_EFFECT_ID_FINISH_EFFECT) {
+            led_status_set_identifying(false);
+        } else {
+            led_status_pulse(LED_PULSE_OK);
+        }
+        break;
+    }
     case ESP_ZB_CORE_CMD_READ_ATTR_RESP_CB_ID:
         ret = zb_read_attr_resp_handler((esp_zb_zcl_cmd_read_attr_resp_message_t *)message);
         break;

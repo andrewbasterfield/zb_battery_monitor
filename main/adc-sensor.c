@@ -15,7 +15,7 @@
 
 // 1: ignore the ADC and return a 15.0V to 11.5V sawtooth, 0.1V per reading.
 // Must be 0 for real hardware.
-#define USE_SIMULATED_VOLTAGE 1
+#define USE_SIMULATED_VOLTAGE 0
 
 #define VOLTAGE_DIVIDER_CHANNEL ADC_CHANNEL_0  // GPIO1 on ESP32-H2
 #define SAMPLE_COUNT 64                        // Averaged per reading to cut noise
@@ -23,7 +23,7 @@
 // Ratio = (R1 + R2) / R2 with R1 on the battery side. 47k/10k gives 5.7, so 16V
 // reads as 2.8V at the pin. Set from your actual resistors, then calibrate
 // against a meter: 1% parts alone leave about +/-0.25V at 12.5V.
-#define VOLTAGE_DIVIDER_RATIO 5.7f
+#define VOLTAGE_DIVIDER_RATIO 5.78f
 #define ADC_VREF 3300              // mV full scale; only used when calibration is unavailable
 
 static adc_oneshot_unit_handle_t adc1_handle;

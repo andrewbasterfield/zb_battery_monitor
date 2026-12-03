@@ -16,12 +16,16 @@
 #define MANUFACTURER_NAME "\x09""ESPRESSIF"
 #define MODEL_IDENTIFIER "\x07" CONFIG_IDF_TARGET   // "esp32h2"; the Z2M converter matches on this
 
-#define MEASUREMENT_INTERVAL_MS 7500
+#define MEASUREMENT_INTERVAL_MS 60000
 
 // --- Zigbee network ---
 #define INSTALLCODE_POLICY_ENABLE false
 #define ED_AGING_TIMEOUT ESP_ZB_ED_AGING_TIMEOUT_64MIN  // Parent drops us after this long without contact
-#define ED_KEEP_ALIVE 3000                              // ms between keep-alives to the parent
+// Keep-alive / parent poll interval (ms). 5 s stays within the ~7.6 s Zigbee
+// parent indirect-message buffer so Z2M threshold writes succeed reliably while
+// keeping the radio asleep >99% of the time. Raise to 30000-60000 to cut radio
+// wakeups further if inbound write retries are acceptable.
+#define ED_KEEP_ALIVE 5000
 #define HA_ESP_VOLTAGE_SENSOR_ENDPOINT 1
 #define ESP_ZB_PRIMARY_CHANNEL_MASK ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK
 
@@ -61,11 +65,12 @@ void register_threshold_validation(void);
  * reporting entries locally. Reports go to whatever is bound (the coordinator).
  * Z2M may overwrite these when it configures the device; that is fine.
  *
- * - BatteryPercentageRemaining: 5-60 s, change >= 1%
- * - BatteryAlarmState: 1-300 s, any change
- * - Analog Input PresentValue: 5-60 s, change >= 0.1V
+ * - BatteryPercentageRemaining: 60-600 s, change >= 1%
+ * - BatteryAlarmState: 5-900 s, any change
+ * - Analog Input PresentValue: 60-600 s, change >= 0.1V
  *
  * BatteryVoltage is absent: the SDK does not mark it reportable.
+ * Must be called with the Zigbee stack lock held (e.g. from esp_zb_app_signal_handler).
  */
 void configure_reporting(void);
 
@@ -82,6 +87,7 @@ esp_err_t zb_action_handler(esp_zb_core_action_callback_id_t callback_id, const 
  *
  * Does not change the attribute; set it first with esp_zb_zcl_set_attribute_val().
  * Use for events that should not wait for the reporting interval.
+ * Caller must hold the Zigbee stack lock.
  *
  * @return Result of queuing the report, not of delivery.
  */
