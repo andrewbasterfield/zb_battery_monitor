@@ -1,5 +1,5 @@
 /**
- * @file led-status.h
+ * @file led_status.h
  * @brief Status LED contract for the onboard WS2812 RGB LED (GPIO8 on ESP32-H2 devkits).
  *
  * Contract (highest priority first):

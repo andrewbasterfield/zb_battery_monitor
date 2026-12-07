@@ -1,11 +1,11 @@
 /**
- * @file led-status.c
+ * @file led_status.c
  * @brief Low-power-safe WS2812 status LED controller using ESP-IDF RMT TX.
  *
  * RMT is enabled only for the ~30 us frame transmission and disabled immediately
  * after the WS2812 latch delay so it never holds an ESP-IDF PM lock during light sleep.
  */
-#include "led-status.h"
+#include "led_status.h"
 #include "sdkconfig.h"
 
 #if CONFIG_VOLTMETER_LED_STATUS_ENABLE
