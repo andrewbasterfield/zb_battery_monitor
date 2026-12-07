@@ -5,9 +5,9 @@ import { presets as e, access as ea } from 'zigbee-herdsman-converters/lib/expos
 const thresholdAttrs = {critical_threshold: 'batteryVoltMinThres', low_threshold: 'batteryVoltThres1'};
 
 export default {
-    zigbeeModel: ['esp32h2'],
-    model: 'esp32h2',
-    vendor: 'ESPRESSIF',
+    zigbeeModel: ['zb-battery-monitor'],
+    model: 'zb-battery-monitor',
+    vendor: 'andrewbasterfield',
     description: 'Automotive Voltmeter Thingy',
     extend: [
         m.identify({isSleepy: true}),

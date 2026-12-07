@@ -7,6 +7,7 @@
 #include "zb_device.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "esp_check.h"
 #include "esp_log.h"
@@ -29,9 +30,8 @@ _Static_assert(BATTERY_ALARM_LOW == (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM
 
 #define TAG "ZB_DEVICE"
 
-// Basic cluster strings are ZCL character strings: first byte is the length.
-#define MANUFACTURER_NAME "\x09" "ESPRESSIF"
-#define MODEL_IDENTIFIER "\x07" CONFIG_IDF_TARGET // "esp32h2"; matched by esp_voltmeter.mjs
+#define MANUFACTURER_NAME "andrewbasterfield"
+#define MODEL_IDENTIFIER "zb-battery-monitor" // Matched by esp_voltmeter.mjs
 
 #define COORDINATOR_ADDR 0x0000
 #define HA_VOLTAGE_SENSOR_ENDPOINT 1
@@ -420,6 +420,18 @@ static void identify_notify_handler(uint8_t identify_on)
     led_status_set_identifying(identify_on != 0);
 }
 
+static esp_err_t add_basic_zcl_string(esp_zb_attribute_list_t *attr_list, uint16_t attr_id, const char *str)
+{
+    size_t len = strlen(str);
+    if (len > 254) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    uint8_t zcl_str[256];
+    zcl_str[0] = (uint8_t)len;
+    memcpy(&zcl_str[1], str, len);
+    return esp_zb_basic_cluster_add_attr(attr_list, attr_id, zcl_str);
+}
+
 static esp_zb_ep_list_t *create_device_endpoints(battery_thresholds_t boot_thresholds)
 {
     esp_zb_cluster_list_t *clusters = esp_zb_zcl_cluster_list_create();
@@ -434,10 +446,8 @@ static esp_zb_ep_list_t *create_device_endpoints(battery_thresholds_t boot_thres
 #endif
     ESP_ERROR_CHECK(esp_zb_basic_cluster_add_attr(basic_attrs, ESP_ZB_ZCL_ATTR_BASIC_ZCL_VERSION_ID, &zcl_version));
     ESP_ERROR_CHECK(esp_zb_basic_cluster_add_attr(basic_attrs, ESP_ZB_ZCL_ATTR_BASIC_POWER_SOURCE_ID, &power_source));
-    ESP_ERROR_CHECK(
-        esp_zb_basic_cluster_add_attr(basic_attrs, ESP_ZB_ZCL_ATTR_BASIC_MANUFACTURER_NAME_ID, MANUFACTURER_NAME));
-    ESP_ERROR_CHECK(
-        esp_zb_basic_cluster_add_attr(basic_attrs, ESP_ZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID, MODEL_IDENTIFIER));
+    ESP_ERROR_CHECK(add_basic_zcl_string(basic_attrs, ESP_ZB_ZCL_ATTR_BASIC_MANUFACTURER_NAME_ID, MANUFACTURER_NAME));
+    ESP_ERROR_CHECK(add_basic_zcl_string(basic_attrs, ESP_ZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID, MODEL_IDENTIFIER));
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_basic_cluster(clusters, basic_attrs, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
 
     // Identify cluster: blinks onboard RGB LED white while identify_time > 0.
@@ -495,7 +505,7 @@ static void esp_zb_task(void *pvParameters)
 {
     (void)pvParameters;
 
-    // Temporary fixed IEEE address (to be replaced with factory eFuse MAC in Phase 5).
+    // Fixed IEEE address for deterministic pairing; change before putting two boards on one network.
     uint8_t custom_ieee_addr[8] = {0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x01};
     esp_zb_set_long_address(custom_ieee_addr);
 
