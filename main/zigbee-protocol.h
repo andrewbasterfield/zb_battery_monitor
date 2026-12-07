@@ -16,16 +16,9 @@
 #define MANUFACTURER_NAME "\x09""ESPRESSIF"
 #define MODEL_IDENTIFIER "\x07" CONFIG_IDF_TARGET   // "esp32h2"; the Z2M converter matches on this
 
-#define MEASUREMENT_INTERVAL_MS 60000
-
 // --- Zigbee network ---
 #define INSTALLCODE_POLICY_ENABLE false
 #define ED_AGING_TIMEOUT ESP_ZB_ED_AGING_TIMEOUT_64MIN  // Parent drops us after this long without contact
-// Keep-alive / parent poll interval (ms). 5 s stays within the ~7.6 s Zigbee
-// parent indirect-message buffer so Z2M threshold writes succeed reliably while
-// keeping the radio asleep >99% of the time. Raise to 30000-60000 to cut radio
-// wakeups further if inbound write retries are acceptable.
-#define ED_KEEP_ALIVE 5000
 #define HA_ESP_VOLTAGE_SENSOR_ENDPOINT 1
 #define ESP_ZB_PRIMARY_CHANNEL_MASK ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK
 

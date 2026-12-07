@@ -15,10 +15,10 @@ typedef void (*esp_zb_zcl_command_send_status_callback_t)(esp_zb_zcl_command_sen
 #include "esp_zigbee_core.h"
 #include "zcl/esp_zigbee_zcl_common.h"
 #include "esp_check.h"
-#include "nvs_flash.h"
-#include "nvs.h"
+#include "sdkconfig.h"
 
 #include "battery_model.h"
+#include "settings_store.h"
 #include "zigbee-protocol.h"
 #include "led-status.h"
 #include "zcl/esp_zigbee_zcl_command.h"  // Last; see the workaround above
@@ -225,15 +225,27 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct)
         if (err_status == ESP_OK) {
             ESP_LOGI(TAG, "Device started up in %s factory-reset mode",
                      esp_zb_bdb_is_factory_new() ? "" : "non");
-            led_status_set_joining(true);
             if (esp_zb_bdb_is_factory_new()) {
+                led_status_set_joining(true);
                 ESP_LOGI(TAG, "Factory new device - starting network steering");
                 esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
             } else {
+#if CONFIG_ZB_ZCZR
+                // Per Zigbee BDB spec, Network Steering on a joined Router opens Permit
+                // Joining for 180 s instead of rejoining; resume directly from stored NVRAM.
+                ESP_LOGI(TAG, "Router rebooted on existing network");
+                zigbee_connected = true;
+                led_status_set_joining(false);
+                led_status_pulse(LED_PULSE_OK);
+                configure_reporting();
+                configure_binding();
+#else
                 // Steer rather than rely on the stored network: zigbee_connected and
                 // the reporting/binding setup only happen on a STEERING success.
-                ESP_LOGI(TAG, "Non-factory device - attempting to rejoin network");
+                led_status_set_joining(true);
+                ESP_LOGI(TAG, "Non-factory End Device - attempting to rejoin network");
                 esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
+#endif
             }
             ESP_LOGI(TAG, "PAN ID: 0x%04hx, Channel: %d", esp_zb_get_pan_id(), esp_zb_get_current_channel());
         } else {
@@ -302,27 +314,11 @@ static esp_err_t zb_attribute_handler(const esp_zb_zcl_set_attr_value_message_t 
     if (message->info.cluster == ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG) {
         if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID ||
             message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID) {
-
-            nvs_handle_t my_handle;
-            esp_err_t err = nvs_open("storage", NVS_READWRITE, &my_handle);
+            uint8_t val = *(const uint8_t *)message->attribute.data.value;
+            esp_err_t err = (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID)
+                                ? settings_store_save_critical_threshold(val)
+                                : settings_store_save_low_threshold(val);
             if (err == ESP_OK) {
-                uint8_t val = *(uint8_t*)message->attribute.data.value;
-                const char* key = "";
-                if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID) key = "min_thresh";
-                else if (message->attribute.id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID) key = "thresh1";
-
-                err = nvs_set_u8(my_handle, key, val);
-                if (err == ESP_OK) {
-                    err = nvs_commit(my_handle);
-                    if (err == ESP_OK) {
-                        ESP_LOGI(TAG, "Saved attribute 0x%x value %d to NVS key '%s'", message->attribute.id, val, key);
-                    }
-                }
-                nvs_close(my_handle);
-            }
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to save attribute to NVS: %s", esp_err_to_name(err));
-            } else {
                 led_status_pulse(LED_PULSE_OK);
             }
         }

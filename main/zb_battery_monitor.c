@@ -18,17 +18,17 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_pm.h"
-#include "nvs_flash.h"
-#include "nvs.h"
+#include "sdkconfig.h"
 
 #include "battery_model.h"
+#include "settings_store.h"
 #include "zigbee-protocol.h"
 
 #define TAG "ZB_BATTERY_MONITOR"
 
-// 1 = Router (relays for other devices), 0 = Sleepy End Device.
-// Router mode also needs CONFIG_ZB_ZCZR=y in place of CONFIG_ZB_ZED in sdkconfig.
-#define ROUTER_MODE 0
+#if !defined(CONFIG_ZB_ZCZR) && !defined(CONFIG_ZB_ZED)
+#error "Select either CONFIG_ZB_ZED (End Device) or CONFIG_ZB_ZCZR (Router) in sdkconfig"
+#endif
 
 // Ensure domain alarm values stay aligned with ZCL Power Configuration BatteryAlarmState bits.
 _Static_assert(BATTERY_ALARM_CRITICAL == (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_VOLTAGE_LOW),
@@ -149,10 +149,11 @@ static void voltage_measurement_task(void *pvParameters)
         esp_zb_lock_acquire(portMAX_DELAY);
         update_zigbee_voltage_attributes(current_voltage);
         esp_zb_lock_release();
-        vTaskDelay(pdMS_TO_TICKS(MEASUREMENT_INTERVAL_MS));
+        vTaskDelay(pdMS_TO_TICKS(CONFIG_VOLTMETER_MEASUREMENT_INTERVAL_MS));
     }
 }
 
+#if !CONFIG_ZB_ZCZR
 static esp_err_t power_save_init(void)
 {
     esp_err_t rc = ESP_OK;
@@ -169,6 +170,7 @@ static esp_err_t power_save_init(void)
 #endif
     return rc;
 }
+#endif // !CONFIG_ZB_ZCZR
 
 static void identify_notify_handler(uint8_t identify_on)
 {
@@ -190,15 +192,15 @@ static void esp_zb_task(void *pvParameters)
         ieee_addr[7], ieee_addr[6], ieee_addr[5], ieee_addr[4],
         ieee_addr[3], ieee_addr[2], ieee_addr[1], ieee_addr[0]);
 
-#if ROUTER_MODE
+#if CONFIG_ZB_ZCZR
     ESP_LOGI(TAG, "Configuring as Zigbee Router");
     esp_zb_cfg_t network_config = {
         .esp_zb_role = ESP_ZB_DEVICE_TYPE_ROUTER,
         .install_code_policy = INSTALLCODE_POLICY_ENABLE,
         .nwk_cfg = {
             .zczr_cfg = {
-                .max_children = 10,
-            }
+                .max_children = CONFIG_VOLTMETER_ROUTER_MAX_CHILDREN,
+            },
         },
     };
 #else
@@ -209,7 +211,7 @@ static void esp_zb_task(void *pvParameters)
         .nwk_cfg = {
             .zed_cfg = {
                 .ed_timeout = ED_AGING_TIMEOUT,
-                .keep_alive = ED_KEEP_ALIVE,
+                .keep_alive = CONFIG_VOLTMETER_ED_KEEP_ALIVE_MS,
             },
         },
     };
@@ -219,14 +221,14 @@ static void esp_zb_task(void *pvParameters)
     ESP_LOGI(TAG, "Initializing Zigbee stack...");
     esp_zb_init(&network_config);
 
-#if ROUTER_MODE
-    ESP_LOGI(TAG, "Zigbee stack initialized with role: Router");
-#else
-    ESP_LOGI(TAG, "Zigbee stack initialized with role: End Device (sleep enabled)");
-#endif
     ESP_LOGI(TAG, "Install code policy: %s", INSTALLCODE_POLICY_ENABLE ? "enabled" : "disabled");
     ESP_LOGI(TAG, "Channel mask: 0x%08x", (unsigned int)ESP_ZB_PRIMARY_CHANNEL_MASK);
-    ESP_LOGI(TAG, "ED timeout: %d, Keep alive: %d", ED_AGING_TIMEOUT, ED_KEEP_ALIVE);
+#if CONFIG_ZB_ZCZR
+    ESP_LOGI(TAG, "Zigbee stack initialized with role: Router (max children: %d)", CONFIG_VOLTMETER_ROUTER_MAX_CHILDREN);
+#else
+    ESP_LOGI(TAG, "Zigbee stack initialized with role: End Device (sleep enabled, timeout: %d, keep alive: %d ms)",
+             ED_AGING_TIMEOUT, CONFIG_VOLTMETER_ED_KEEP_ALIVE_MS);
+#endif
 
     // --- Clusters, all on one endpoint ---
     esp_zb_cluster_list_t *clusters = esp_zb_zcl_cluster_list_create();
@@ -237,7 +239,7 @@ static void esp_zb_task(void *pvParameters)
     uint8_t zcl_version = ESP_ZB_ZCL_BASIC_ZCL_VERSION_DEFAULT_VALUE;
     ESP_ERROR_CHECK(esp_zb_basic_cluster_add_attr(basic_cluster_attributes, ESP_ZB_ZCL_ATTR_BASIC_ZCL_VERSION_ID, &zcl_version));
 
-#if ROUTER_MODE
+#if CONFIG_ZB_ZCZR
     uint8_t power_source = 0x01; // ZCL: mains, single phase
 #else
     uint8_t power_source = 0x03; // ZCL: battery
@@ -257,37 +259,7 @@ static void esp_zb_task(void *pvParameters)
 
     // Power Configuration: voltage, percentage, thresholds and alarm state.
     esp_zb_attribute_list_t *power_config_cluster_attributes = esp_zb_power_config_cluster_create(NULL);
-
-    // Thresholds persist in NVS namespace "storage", u8 in 100mV units:
-    // "min_thresh" (critical) and "thresh1" (low). Written by zb_attribute_handler().
-    nvs_handle_t my_handle;
-    esp_err_t err = nvs_open("storage", NVS_READWRITE, &my_handle);
-
-    battery_thresholds_t boot_thresholds = battery_thresholds_defaults();
-
-    if (err == ESP_OK) {
-        uint8_t stored_val;
-        // Stored thresholds may predate validation; ignore anything out of range.
-        if (nvs_get_u8(my_handle, "min_thresh", &stored_val) == ESP_OK) {
-            if (battery_threshold_is_valid(stored_val)) {
-                boot_thresholds.critical_100mv = stored_val;
-                ESP_LOGI(TAG, "Loaded Min Threshold from NVS: %d", boot_thresholds.critical_100mv);
-            } else {
-                ESP_LOGW(TAG, "Ignoring out-of-range Min Threshold in NVS: %d", stored_val);
-            }
-        }
-        if (nvs_get_u8(my_handle, "thresh1", &stored_val) == ESP_OK) {
-            if (battery_threshold_is_valid(stored_val)) {
-                boot_thresholds.low_100mv = stored_val;
-                ESP_LOGI(TAG, "Loaded Threshold1 from NVS: %d", boot_thresholds.low_100mv);
-            } else {
-                ESP_LOGW(TAG, "Ignoring out-of-range Threshold1 in NVS: %d", stored_val);
-            }
-        }
-        nvs_close(my_handle);
-    } else {
-        ESP_LOGW(TAG, "Error (%s) opening NVS handle!", esp_err_to_name(err));
-    }
+    battery_thresholds_t boot_thresholds = settings_store_load_thresholds();
 
     // The stack copies each initial value at registration. These locals are not
     // linked to the live attributes afterwards; see update_zigbee_voltage_attributes().
@@ -360,18 +332,10 @@ void app_main(void)
     };
 
     // NVS holds our thresholds. Zigbee network state lives in the zb_storage partition.
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        // Erasing loses stored thresholds; the defaults apply until they are set again.
-        ESP_LOGW(TAG, "NVS corrupted or new version found, erasing...");
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
-    ESP_LOGI(TAG, "NVS init result: %s", esp_err_to_name(ret));
+    ESP_ERROR_CHECK(settings_store_init());
 
     ESP_ERROR_CHECK(esp_zb_platform_config(&platform_config));
-#if !ROUTER_MODE
+#if !CONFIG_ZB_ZCZR
     ESP_ERROR_CHECK(power_save_init());
 #endif
     adc_sensor_init();
