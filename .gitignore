@@ -1,5 +1,6 @@
-# ESP-IDF build & generated configuration
+# ESP-IDF & host test build directories
 /build/
+/build-*/
 /cmake-build-*/
 /managed_components/
 /sdkconfig

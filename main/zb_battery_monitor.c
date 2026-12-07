@@ -20,8 +20,8 @@
 #include "esp_pm.h"
 #include "nvs_flash.h"
 #include "nvs.h"
-#include <math.h>
 
+#include "battery_model.h"
 #include "zigbee-protocol.h"
 
 #define TAG "ZB_BATTERY_MONITOR"
@@ -30,9 +30,14 @@
 // Router mode also needs CONFIG_ZB_ZCZR=y in place of CONFIG_ZB_ZED in sdkconfig.
 #define ROUTER_MODE 0
 
-// Last value written to BatteryAlarmState: 0, ALARM_LOW or ALARM_CRITICAL.
-// Also feeds the hysteresis in compute_alarm_state().
-static uint32_t previous_alarm_state = 0;
+// Ensure domain alarm values stay aligned with ZCL Power Configuration BatteryAlarmState bits.
+_Static_assert(BATTERY_ALARM_CRITICAL == (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_VOLTAGE_LOW),
+               "BATTERY_ALARM_CRITICAL must match ZCL Power Config bit 0");
+_Static_assert(BATTERY_ALARM_LOW == (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_ALARM1),
+               "BATTERY_ALARM_LOW must match ZCL Power Config bit 1");
+
+// Last alarm state written to BatteryAlarmState; also feeds hysteresis in battery_evaluate().
+static battery_alarm_t previous_alarm_state = BATTERY_ALARM_OK;
 
 /**
  * @brief Reads a u8 server attribute from the stack's attribute storage.
@@ -62,38 +67,6 @@ static void set_zcl_attribute(uint16_t cluster_id, uint16_t attr_id, void *value
     }
 }
 
-// BatteryAlarmState bits. Exactly one is set at a time; the Z2M converter maps
-// 0/1/2 to ok/critical/low, and its battery_low is true for either.
-#define ALARM_CRITICAL (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_VOLTAGE_LOW) // Bit 0: below MinThreshold
-#define ALARM_LOW      (1u << ESP_ZB_ZCL_POWER_CONFIG_BATTERY_ALARM_MASK_ALARM1)      // Bit 1: below Threshold1
-
-/**
- * @brief Maps a voltage to a batteryAlarmState bitmap, with hysteresis.
- *
- * Alarms raise as soon as voltage drops below a threshold, but only clear once
- * it rises ALARM_HYSTERESIS_V above it. Stops noise near a threshold from
- * toggling the alarm, and sending a report, on every reading.
- *
- * @param voltage Measured voltage.
- * @param critical_v Critical threshold (batteryVoltageMinThreshold).
- * @param low_v Low threshold (batteryVoltageThreshold1).
- * @param prev_state Alarm state from the previous reading.
- * @return ALARM_CRITICAL, ALARM_LOW or 0.
- */
-static uint32_t compute_alarm_state(float voltage, float critical_v, float low_v, uint32_t prev_state)
-{
-    float critical_exit = (prev_state == ALARM_CRITICAL) ? critical_v + ALARM_HYSTERESIS_V : critical_v;
-    float low_exit = (prev_state != 0) ? low_v + ALARM_HYSTERESIS_V : low_v;
-
-    if (voltage < critical_exit) {
-        return ALARM_CRITICAL;
-    }
-    if (voltage < low_exit) {
-        return ALARM_LOW;
-    }
-    return 0;
-}
-
 /**
  * @brief Updates ZCL voltage, percentage, and alarm attributes for one reading.
  *
@@ -105,68 +78,53 @@ static void update_zigbee_voltage_attributes(float battery_voltage)
 
     // Re-read the thresholds each time: the coordinator may have changed them,
     // and the stack keeps its own copy rather than the locals registered at boot.
-    uint8_t battery_low_threshold = read_zcl_attribute_uint8(
+    uint8_t raw_critical = read_zcl_attribute_uint8(
         HA_ESP_VOLTAGE_SENSOR_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
         ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID);
-    uint8_t battery_threshold1 = read_zcl_attribute_uint8(
+    uint8_t raw_low = read_zcl_attribute_uint8(
         HA_ESP_VOLTAGE_SENSOR_ENDPOINT, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
         ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID);
 
     // Backstop in case a write got past register_threshold_validation().
-    if (!THRESHOLD_IN_RANGE(battery_low_threshold)) {
-        ESP_LOGW(TAG, "Min Threshold %d out of range, using default", battery_low_threshold);
-        battery_low_threshold = DEFAULT_CRITICAL_100MV;
+    if (!battery_threshold_is_valid(raw_critical)) {
+        ESP_LOGW(TAG, "Min Threshold %d out of range, using default", raw_critical);
     }
-    if (!THRESHOLD_IN_RANGE(battery_threshold1)) {
-        ESP_LOGW(TAG, "Threshold1 %d out of range, using default", battery_threshold1);
-        battery_threshold1 = DEFAULT_LOW_100MV;
+    if (!battery_threshold_is_valid(raw_low)) {
+        ESP_LOGW(TAG, "Threshold1 %d out of range, using default", raw_low);
     }
-    // Inverted pair: collapse the LOW band instead of rejecting either write.
-    // Lets the user raise both thresholds in either order.
-    if (battery_threshold1 < battery_low_threshold) {
-        ESP_LOGW(TAG, "Threshold1 %d below Min Threshold %d, treating as equal",
-                 battery_threshold1, battery_low_threshold);
-        battery_threshold1 = battery_low_threshold;
+    if (battery_threshold_is_valid(raw_critical) && battery_threshold_is_valid(raw_low) && raw_low < raw_critical) {
+        ESP_LOGW(TAG, "Threshold1 %d below Min Threshold %d, treating as equal", raw_low, raw_critical);
     }
 
-    float min_threshold_v = battery_low_threshold / 10.0f;
-    float threshold1_v = battery_threshold1 / 10.0f;
+    battery_thresholds_t thresholds = battery_thresholds_sanitize(raw_critical, raw_low);
+    battery_reading_t reading = battery_evaluate(battery_voltage, thresholds, previous_alarm_state);
 
-    uint32_t current_alarm_state = compute_alarm_state(
-        battery_voltage, min_threshold_v, threshold1_v, previous_alarm_state);
-
-    // Round, don't truncate: 12.19V must read 12.2V, not 12.1V.
-    uint8_t battery_voltage_zb = (uint8_t)lroundf(battery_voltage * 10.0f);
-
-    // Linear between EMPTY and FULLY_CHARGED, in 0.5% units. Floor is 1, not 0,
-    // because Z2M ignores a 0 report. Only meaningful at rest: a charging
-    // battery reads 100%.
-    uint8_t battery_percent_zb = (battery_voltage <= EMPTY_VOLTAGE_THRESHOLD) ? 1 :
-                                 (battery_voltage >= FULLY_CHARGED_VOLTAGE_THRESHOLD) ? 200 :
-                                 (uint8_t)(((battery_voltage - EMPTY_VOLTAGE_THRESHOLD) /
-                                 (FULLY_CHARGED_VOLTAGE_THRESHOLD - EMPTY_VOLTAGE_THRESHOLD)) * 200);
-    ESP_LOGI(TAG, "Battery Percentage ZB: %d, Battery Voltage ZB: %d, Thresholds: %.1fV/%.1fV",
-             battery_percent_zb, battery_voltage_zb, min_threshold_v, threshold1_v);
+    ESP_LOGI(TAG, "Battery Percentage ZB: %d, Battery Voltage ZB: %d, Thresholds: %.1fV/%.1fV%s",
+             reading.zcl_percent_half, reading.zcl_voltage_100mv,
+             thresholds.critical_100mv / 10.0f, thresholds.low_100mv / 10.0f,
+             reading.is_charging ? " (charging)" : "");
 
     // Reportable attributes are sent by the stack per configure_reporting().
-    set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &battery_voltage_zb);
-    set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &battery_percent_zb);
-    set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT, ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID, &battery_voltage);
+    set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+                      &reading.zcl_voltage_100mv);
+    set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+                      ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &reading.zcl_percent_half);
+    set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT, ESP_ZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID,
+                      &reading.voltage_v);
 
     // Brief 200 ms activity pulse reflecting current alarm state.
-    led_pulse_t pulse = (current_alarm_state == ALARM_CRITICAL) ? LED_PULSE_CRITICAL :
-                        (current_alarm_state == ALARM_LOW)      ? LED_PULSE_LOW :
-                                                                  LED_PULSE_OK;
+    led_pulse_t pulse = (reading.alarm == BATTERY_ALARM_CRITICAL) ? LED_PULSE_CRITICAL :
+                        (reading.alarm == BATTERY_ALARM_LOW)      ? LED_PULSE_LOW :
+                                                                    LED_PULSE_OK;
     led_status_pulse(pulse);
 
-    if (current_alarm_state != previous_alarm_state) {
-        previous_alarm_state = current_alarm_state;
-        ESP_LOGI(TAG, "Voltage alarm state changed to: %s",
-                 (current_alarm_state == 0) ? "OK" :
-                 (current_alarm_state == 1) ? "CRITICAL" :
-                 (current_alarm_state == 2) ? "LOW" : "UNSUPPORTED");
+    if (reading.alarm != previous_alarm_state) {
+        previous_alarm_state = reading.alarm;
+        ESP_LOGI(TAG, "Voltage alarm state changed to: %s", battery_alarm_to_string(reading.alarm));
 
-        set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_STATE_ID, &current_alarm_state);
+        uint32_t alarm_bitmap = (uint32_t)reading.alarm;
+        set_zcl_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+                          ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_STATE_ID, &alarm_bitmap);
 
         // Report now rather than waiting for the reporting interval. Before joining
         // this is skipped; the periodic report picks the state up after join.
@@ -305,24 +263,23 @@ static void esp_zb_task(void *pvParameters)
     nvs_handle_t my_handle;
     esp_err_t err = nvs_open("storage", NVS_READWRITE, &my_handle);
 
-    uint8_t battery_low_threshold = DEFAULT_CRITICAL_100MV;
-    uint8_t battery_threshold1 = DEFAULT_LOW_100MV;
+    battery_thresholds_t boot_thresholds = battery_thresholds_defaults();
 
     if (err == ESP_OK) {
         uint8_t stored_val;
         // Stored thresholds may predate validation; ignore anything out of range.
         if (nvs_get_u8(my_handle, "min_thresh", &stored_val) == ESP_OK) {
-            if (THRESHOLD_IN_RANGE(stored_val)) {
-                battery_low_threshold = stored_val;
-                ESP_LOGI(TAG, "Loaded Min Threshold from NVS: %d", battery_low_threshold);
+            if (battery_threshold_is_valid(stored_val)) {
+                boot_thresholds.critical_100mv = stored_val;
+                ESP_LOGI(TAG, "Loaded Min Threshold from NVS: %d", boot_thresholds.critical_100mv);
             } else {
                 ESP_LOGW(TAG, "Ignoring out-of-range Min Threshold in NVS: %d", stored_val);
             }
         }
         if (nvs_get_u8(my_handle, "thresh1", &stored_val) == ESP_OK) {
-            if (THRESHOLD_IN_RANGE(stored_val)) {
-                battery_threshold1 = stored_val;
-                ESP_LOGI(TAG, "Loaded Threshold1 from NVS: %d", battery_threshold1);
+            if (battery_threshold_is_valid(stored_val)) {
+                boot_thresholds.low_100mv = stored_val;
+                ESP_LOGI(TAG, "Loaded Threshold1 from NVS: %d", boot_thresholds.low_100mv);
             } else {
                 ESP_LOGW(TAG, "Ignoring out-of-range Threshold1 in NVS: %d", stored_val);
             }
@@ -345,11 +302,12 @@ static void esp_zb_task(void *pvParameters)
     ESP_ERROR_CHECK(esp_zb_power_config_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID, &battery_percent_zb));
 
     // Thresholds added by hand with READ_WRITE access so the coordinator can set them.
-    ESP_ERROR_CHECK(esp_zb_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID, ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &battery_low_threshold));
+    ESP_ERROR_CHECK(esp_zb_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID, ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &boot_thresholds.critical_100mv));
 
-    ESP_ERROR_CHECK(esp_zb_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID, ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &battery_threshold1));
+    ESP_ERROR_CHECK(esp_zb_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID, ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &boot_thresholds.low_100mv));
 
-    ESP_ERROR_CHECK(esp_zb_power_config_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_STATE_ID, &previous_alarm_state));
+    uint32_t initial_alarm_bitmap = (uint32_t)previous_alarm_state;
+    ESP_ERROR_CHECK(esp_zb_power_config_cluster_add_attr(power_config_cluster_attributes, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_ALARM_STATE_ID, &initial_alarm_bitmap));
 
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_power_config_cluster(clusters, power_config_cluster_attributes, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE));
 

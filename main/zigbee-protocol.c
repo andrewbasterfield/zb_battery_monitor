@@ -18,6 +18,7 @@ typedef void (*esp_zb_zcl_command_send_status_callback_t)(esp_zb_zcl_command_sen
 #include "nvs_flash.h"
 #include "nvs.h"
 
+#include "battery_model.h"
 #include "zigbee-protocol.h"
 #include "led-status.h"
 #include "zcl/esp_zigbee_zcl_command.h"  // Last; see the workaround above
@@ -39,9 +40,9 @@ static signed int power_config_check_value(uint16_t attr_id, uint8_t endpoint, u
 {
     if (attr_id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID ||
         attr_id == ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_THRESHOLD1_ID) {
-        if (!value || !THRESHOLD_IN_RANGE(*value)) {
+        if (!value || !battery_threshold_is_valid(*value)) {
             ESP_LOGW(TAG, "Rejected write to attribute 0x%04x: %d outside %d-%d",
-                     attr_id, value ? *value : -1, THRESHOLD_MIN_100MV, THRESHOLD_MAX_100MV);
+                     attr_id, value ? *value : -1, BATTERY_THRESHOLD_MIN_100MV, BATTERY_THRESHOLD_MAX_100MV);
             return ESP_ERR_INVALID_ARG;
         }
     }
