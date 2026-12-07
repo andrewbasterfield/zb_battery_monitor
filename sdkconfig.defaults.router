@@ -1,0 +1,6 @@
+# Overlay on top of sdkconfig.defaults for stationary / mains-backed Router builds:
+#   idf.py -B build-router -DSDKCONFIG=build-router/sdkconfig \
+#     -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.router" build
+CONFIG_ZB_ZCZR=y
+CONFIG_PM_ENABLE=n
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=n

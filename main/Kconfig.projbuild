@@ -1,0 +1,78 @@
+menu "Automotive Voltmeter"
+
+    config VOLTMETER_SIMULATED_VOLTAGE
+        bool "Use simulated sawtooth voltage instead of ADC"
+        default n
+        help
+            Ignore ADC hardware and emit a synthetic 15.0 V down to 11.5 V
+            sawtooth (0.1 V step per reading) for bench or software testing.
+
+    config VOLTMETER_ADC_CHANNEL
+        int "ADC1 channel for battery voltage divider"
+        depends on !VOLTMETER_SIMULATED_VOLTAGE
+        range 0 4
+        default 0
+        help
+            ADC1 channel index connected to the resistor divider output.
+            On ESP32-H2, channel 0 maps to GPIO1 (channels 0..4 -> GPIO1..GPIO5).
+
+    config VOLTMETER_ADC_SAMPLE_COUNT
+        int "ADC samples averaged per reading"
+        depends on !VOLTMETER_SIMULATED_VOLTAGE
+        range 1 256
+        default 64
+        help
+            Number of oneshot ADC readings averaged per measurement cycle.
+
+    config VOLTMETER_DIVIDER_RATIO_MILLI
+        int "Voltage divider ratio x1000 ((R1 + R2) / R2 * 1000)"
+        depends on !VOLTMETER_SIMULATED_VOLTAGE
+        range 1000 20000
+        default 5780
+        help
+            Resistor divider scale factor multiplied by 1000.
+            Nominal 47 kOhm / 10 kOhm is 5700; calibrate against a multimeter
+            at the battery terminals (5780 = 5.780).
+
+    config VOLTMETER_MEASUREMENT_INTERVAL_MS
+        int "Voltage measurement interval (ms)"
+        range 1000 3600000
+        default 60000
+        help
+            Period between battery voltage measurements in milliseconds.
+
+    config VOLTMETER_ED_KEEP_ALIVE_MS
+        int "End Device parent poll / keep-alive interval (ms)"
+        depends on ZB_ZED
+        range 1000 300000
+        default 5000
+        help
+            Zigbee MAC data poll period for Sleepy End Device mode.
+            5000 ms stays within the ~7.6 s parent indirect-message timeout so
+            remote threshold writes succeed on the first attempt while keeping
+            the radio asleep >99% of the time.
+
+    config VOLTMETER_ROUTER_MAX_CHILDREN
+        int "Maximum Zigbee children in Router mode"
+        depends on ZB_ZCZR
+        range 1 64
+        default 10
+        help
+            Maximum child End Devices this node accepts when built as a Zigbee Router.
+
+    config VOLTMETER_LED_STATUS_ENABLE
+        bool "Enable onboard WS2812 RGB status LED"
+        default y
+        help
+            Drive a WS2812 RGB LED via RMT for join, identify, and alarm pulses.
+            Disable on bare modules without an RGB LED to save RAM and RMT setup.
+
+    config VOLTMETER_LED_STATUS_GPIO
+        int "WS2812 RGB status LED GPIO"
+        depends on VOLTMETER_LED_STATUS_ENABLE
+        range 0 27
+        default 8
+        help
+            GPIO connected to the WS2812 data-in pin (GPIO8 on ESP32-H2 devkits).
+
+endmenu

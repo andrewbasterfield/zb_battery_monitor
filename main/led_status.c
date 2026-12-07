@@ -1,11 +1,14 @@
 /**
- * @file led-status.c
+ * @file led_status.c
  * @brief Low-power-safe WS2812 status LED controller using ESP-IDF RMT TX.
  *
  * RMT is enabled only for the ~30 us frame transmission and disabled immediately
  * after the WS2812 latch delay so it never holds an ESP-IDF PM lock during light sleep.
  */
-#include "led-status.h"
+#include "led_status.h"
+#include "sdkconfig.h"
+
+#if CONFIG_VOLTMETER_LED_STATUS_ENABLE
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -18,7 +21,7 @@
 
 #define TAG "LED_STATUS"
 
-#define LED_STATUS_GPIO         8
+#define LED_STATUS_GPIO         CONFIG_VOLTMETER_LED_STATUS_GPIO
 #define LED_RMT_RESOLUTION_HZ   (8 * 1000 * 1000)   // 8 MHz -> 125 ns/tick (divides 32 MHz XTAL & 96 MHz PLL cleanly)
 
 #define LED_PULSE_MS            200
@@ -222,3 +225,26 @@ void led_status_pulse(led_pulse_t pulse)
     atomic_store(&pending_pulse, (int)pulse);
     wake_led_task();
 }
+
+#else // !CONFIG_VOLTMETER_LED_STATUS_ENABLE
+
+void led_status_init(void)
+{
+}
+
+void led_status_set_joining(bool joining)
+{
+    (void)joining;
+}
+
+void led_status_set_identifying(bool identifying)
+{
+    (void)identifying;
+}
+
+void led_status_pulse(led_pulse_t pulse)
+{
+    (void)pulse;
+}
+
+#endif // CONFIG_VOLTMETER_LED_STATUS_ENABLE

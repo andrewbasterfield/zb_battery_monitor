@@ -78,8 +78,8 @@ With 47k/10k (ratio 5.7), 16V at the battery becomes about 2.8V at the pin. This
 ### Notes
 
 -   **Common ground:** battery negative and ESP32-H2 GND must be connected together.
--   **Parked-car drain:** the divider draws about 0.2mA. Router mode (`ROUTER_MODE 1`) keeps the radio on and draws roughly 20-30mA, about 0.5-0.7Ah/day. Use End Device mode on a car that sits. Dev boards also waste several mA on their LDO, USB-UART chip and power LED.
--   **Before deploying:** confirm `USE_SIMULATED_VOLTAGE` is `0` in `main/adc-sensor.c` (default). Then compare the reported voltage with a multimeter at the battery terminals, and adjust `VOLTAGE_DIVIDER_RATIO` until they match.
+-   **Parked-car drain:** the divider draws about 0.2mA. Router mode (`CONFIG_ZB_ZCZR=y`) keeps the radio on and draws roughly 20-30mA, about 0.5-0.7Ah/day. Use End Device mode on a car that sits. Dev boards also waste several mA on their LDO, USB-UART chip and power LED.
+-   **Before deploying:** confirm `CONFIG_VOLTMETER_SIMULATED_VOLTAGE` is disabled (`n`, the default). Then compare the reported voltage with a multimeter at the battery terminals, and adjust `CONFIG_VOLTMETER_DIVIDER_RATIO_MILLI` (`idf.py menuconfig` → **Automotive Voltmeter**) until they match.
 -   **Bench test first:** step a variable bench supply from 11V to 15V to check readings and alarm thresholds before connecting to the car.
 
 ## Software Requirements
@@ -88,12 +88,17 @@ With 47k/10k (ratio 5.7), 16V at the battery becomes about 2.8V at the pin. This
 
 ## Project Structure
 
--   `main/zb_battery_monitor.c`: Main application logic. Handles power management, Zigbee stack initialization (`esp_zb_task`), measurement task, and attribute updates.
--   `main/adc-sensor.c` / `.h`: Handles ADC initialization, calibration, and reading. Includes a voltage simulation mode.
--   `main/led-status.c` / `.h`: Onboard WS2812 RGB status LED controller (GPIO8) with light-sleep-safe RMT TX.
--   `main/zigbee-protocol.c` / `.h`: Manages Zigbee stack configuration, binding, reporting setup, sleep signal handling, and callbacks.
--   `main/idf_component.yml`: Project dependencies (`esp-zigbee-lib`, `esp-zboss-lib`).
--   `esp_voltmeter.mjs`: Custom zigbee2mqtt converter file. Copy this to your zigbee2mqtt `external_converters` directory.
+-   `components/battery_model/`: Pure-C 12V lead-acid domain logic (threshold validation, hysteresis, SoC percentage, ZCL encoding), free of ESP-IDF/Zigbee headers for host testing.
+-   `tests/`: Native host CMake/CTest unit test suite for `battery_model`.
+-   `main/app_main.c`: Application startup and measurement task orchestration.
+-   `main/zb_device.c` / `.h`: Zigbee stack task, ZCL clusters, binding, reporting, lock ownership, and write callbacks.
+-   `main/settings_store.c` / `.h`: NVS initialization and persistence for configurable alarm thresholds.
+-   `main/adc_sensor.c` / `.h`: Fallible ADC1 oneshot driver, eFuse calibration, averaging, and simulation mode.
+-   `main/led_status.c` / `.h`: Onboard WS2812 RGB status LED controller (GPIO8) with light-sleep-safe RMT TX.
+-   `main/Kconfig.projbuild`: Build-time hardware, timing, and simulation options (`Automotive Voltmeter` menu).
+-   `main/idf_component.yml`: Project dependencies (`esp-zigbee-lib`, `esp-zboss-lib` pinned to `~1.6.0`).
+-   `sdkconfig.defaults` / `sdkconfig.defaults.router`: Kconfig defaults for Sleepy End Device (default) and stationary Router builds.
+-   `esp_voltmeter.mjs`: Custom Zigbee2MQTT external converter (`zb-battery-monitor`).
 
 ## Installation & Build
 
@@ -108,12 +113,23 @@ With 47k/10k (ratio 5.7), 16V at the battery becomes about 2.8V at the pin. This
     ```
 
 3.  **Configuration (Optional):**
-    You can adjust settings in the code macros (see [Configuration](#configuration) below).
+    ```bash
+    idf.py menuconfig   # -> "Automotive Voltmeter"
+    ```
 
-4.  **Build:**
+4.  **Build (Sleepy End Device, default):**
     ```bash
     idf.py build
     ```
+
+    **Build (Stationary Router variant):**
+    ```bash
+    idf.py -B build-router -DSDKCONFIG=build-router/sdkconfig \
+      -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.router" \
+      -DIDF_TARGET=esp32h2 build
+    ```
+    > [!WARNING]
+    > Only use Router mode for stationary, continuously powered batteries (e.g., workshop/solar/UPS). Switching an already-flashed board between End Device and Router requires erasing `zb_storage` (`idf.py erase-flash`) and re-pairing in Zigbee2MQTT.
 
 5.  **Flash & Monitor:**
     ```bash
@@ -122,25 +138,29 @@ With 47k/10k (ratio 5.7), 16V at the battery becomes about 2.8V at the pin. This
     > [!NOTE]
     > In End Device mode, ESP32-H2 light sleep disconnects USB-Serial-JTAG once the device sleeps. `idf.py monitor` will drop after startup/joining, and reflashing later may require holding **BOOT**, pressing **RESET**, then running `idf.py flash`.
 
+6.  **Run Host Unit Tests:**
+    ```bash
+    cmake -B build-host -S tests
+    cmake --build build-host
+    ctest --test-dir build-host --output-on-failure
+    ```
+
 ## Configuration
 
-Key settings can be modified in the source files:
+Hardware and timing options live in `idf.py menuconfig` under **Automotive Voltmeter** (`main/Kconfig.projbuild`):
 
-**`main/zb_battery_monitor.c`:**
--   `ROUTER_MODE`: Set to `0` for Sleepy End Device (default, light sleep enabled) or `1` for Router (also requires `CONFIG_ZB_ZCZR=y` instead of `CONFIG_ZB_ZED=y` in `sdkconfig.defaults`).
--   `custom_ieee_addr`: Set a custom MAC address if needed.
+-   `CONFIG_VOLTMETER_SIMULATED_VOLTAGE`: Default `n` (real ADC). Enable (`y`) for synthetic 15.0V–11.5V sawtooth readings.
+-   `CONFIG_VOLTMETER_ADC_CHANNEL`: ADC1 channel index (default `0`, GPIO1 on ESP32-H2).
+-   `CONFIG_VOLTMETER_ADC_SAMPLE_COUNT`: Samples averaged per reading (default `64`).
+-   `CONFIG_VOLTMETER_DIVIDER_RATIO_MILLI`: Resistor divider ratio `(R1 + R2) / R2 * 1000` (default `5780` = `5.780`).
+-   `CONFIG_VOLTMETER_MEASUREMENT_INTERVAL_MS`: Measurement period in ms (default `60000` / 60s).
+-   `CONFIG_VOLTMETER_ED_KEEP_ALIVE_MS`: Sleepy End Device parent poll interval in ms (default `5000` / 5s; keeps Z2M threshold writes within the ~7.6s parent buffer window while keeping the radio asleep >99% of the time).
+-   `CONFIG_VOLTMETER_ROUTER_MAX_CHILDREN`: Max child End Devices accepted in Router mode (default `10`).
+-   `CONFIG_VOLTMETER_LED_STATUS_ENABLE` / `CONFIG_VOLTMETER_LED_STATUS_GPIO`: Enable/configure the WS2812 RGB status LED (default `y`, GPIO `8`).
 
-**`main/adc-sensor.c`:**
--   `USE_SIMULATED_VOLTAGE`: Default `0` (real ADC). Set to `1` to simulate voltage readings without a voltage divider.
--   `VOLTAGE_DIVIDER_CHANNEL`: The ADC channel used (default `ADC_CHANNEL_0`, GPIO1 on ESP32-H2).
--   `VOLTAGE_DIVIDER_RATIO`: Adjust this float value to match your specific resistor values.
-
-**`main/zigbee-protocol.h`:**
--   `CRITICAL_LOW_VOLTAGE_THRESHOLD`: Default 11.8V (configurable via Zigbee).
--   `LOW_VOLTAGE_THRESHOLD`: Default 12.2V (configurable via Zigbee).
--   `FULLY_CHARGED_VOLTAGE_THRESHOLD`: 12.8V - Reference point for 100% charge calculation.
--   `MEASUREMENT_INTERVAL_MS`: How often to read the sensor (default `60000` ms / 60s).
--   `ED_KEEP_ALIVE`: Parent poll interval in ms (default `5000` ms / 5s; keeps Z2M threshold writes within the ~7.6s parent buffer window while keeping the radio asleep >99% of the time).
+Additional code-level constants:
+-   `custom_ieee_addr` (`main/zb_device.c`): Fixed IEEE address (`DE:AD:BE:EF:00:00:00:01`); change or remove before deploying multiple boards on the same network.
+-   `BATTERY_DEFAULT_CRITICAL_100MV` / `BATTERY_DEFAULT_LOW_100MV` / `BATTERY_EMPTY_VOLTAGE_V` / `BATTERY_FULL_VOLTAGE_V` (`components/battery_model/include/battery_model.h`): Default 12V AGM/lead-acid voltage thresholds (11.8V critical, 12.2V low, 11.8V–12.8V SoC curve).
 
 ## Status LED Contract
 
@@ -169,9 +189,9 @@ To change these, go to the **Exposes** tab in Zigbee2MQTT (or use the Dev Consol
 
 1.  **Initialization:** The app initializes NVS, configures ESP-IDF power management (light sleep + tickless idle in End Device mode), sets up the ADC, loads stored thresholds (or defaults), and starts the Zigbee stack in a dedicated task (`esp_zb_task`).
 2.  **Zigbee Setup:** It registers Basic, Identify, Power Configuration, and Analog Input clusters, then configures binding and reporting once joined.
-3.  **Measurement & Sleep Loop:** Between events, the ESP32-H2 enters light sleep (CPU and flash powered down, radio off). It wakes briefly every `ED_KEEP_ALIVE` (5s) to poll its Zigbee parent, and every `MEASUREMENT_INTERVAL_MS` (60s) in `voltage_measurement_task` to read the ADC and update attributes.
-4.  **Data Processing:** The raw voltage is converted to a percentage (11.8V–12.8V) and checked against the *current* alarm thresholds with 0.1V hysteresis.
-5.  **Persistence:** If you update a threshold via Zigbee, the device picks up the write on its next parent poll, updates the active value, and saves it to NVS.
+3.  **Measurement & Sleep Loop:** Between events, the ESP32-H2 enters light sleep (CPU and flash powered down, radio off). It wakes briefly every `CONFIG_VOLTMETER_ED_KEEP_ALIVE_MS` (5s) to poll its Zigbee parent, and every `CONFIG_VOLTMETER_MEASUREMENT_INTERVAL_MS` (60s) in `voltage_measurement_task` to read the ADC and update attributes.
+4.  **Data Processing:** `battery_model` converts raw voltage to a percentage (11.8V–12.8V) and evaluates the current alarm thresholds with 0.1V hysteresis.
+5.  **Persistence:** If you update a threshold via Zigbee, the device picks up the write on its next parent poll, saves it to NVS via `settings_store`, and immediately wakes `voltage_measurement_task` to re-evaluate the alarm state.
 6.  **Reporting:**
     -   **Battery Percentage:** Automatically reports to the coordinator (min 60s, max 600s, change ≥1%).
     -   **Battery Alarm State:** Automatically reports when voltage crosses thresholds (min 5s, max 900s). Immediate manual report sent to coordinator on state change.

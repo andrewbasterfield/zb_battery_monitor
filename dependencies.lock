@@ -27,6 +27,6 @@ direct_dependencies:
 - espressif/esp-zboss-lib
 - espressif/esp-zigbee-lib
 - idf
-manifest_hash: 5a61b511c00d21ff8ab290e334d10c80bb903f2ac38529313cb0eb4cf120b5ce
+manifest_hash: 0dc141d716f9d0cdccefd13ec88d71f286af4780f329cd56d432a5163b11eefe
 target: esp32h2
 version: 2.0.0
